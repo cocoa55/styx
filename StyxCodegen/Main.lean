@@ -1,4 +1,5 @@
 import Lean
+import Styx.Audit
 
 open Lean Meta
 
@@ -180,18 +181,21 @@ def emitCodec (ns : String) (t : UserType) : M String := do
     let mut enc := ""
     let mut dec := ""
     let mut vals := #[]
+    let mut arbs := #[]
     for (f, ty) in fields do
       let cty ← cppType ty
       let cq := cty
       enc := enc ++ s!"    Codec<{cq}>::encode(out, value.{f});\n"
       dec := dec ++ s!"    auto {f}_ = Codec<{cq}>::decode(in);\n    if (!{f}_) return std::nullopt;\n"
       vals := vals.push s!"*{f}_"
+      arbs := arbs.push s!"Codec<{cq}>::arbitrary(rng)"
     let encBody := if fields.isEmpty then "    static_cast<void>(out);\n    static_cast<void>(value);\n" else enc
     let decBody := if fields.isEmpty then "    static_cast<void>(in);\n" else dec
-    return s!"template <>\nstruct Codec<{qn}> \{\n  static void encode(std::vector<std::uint8_t>& out, const {qn}& value) \{\n{encBody}  }\n  static std::optional<{qn}> decode(ByteCursor& in) \{\n{decBody}    return {qn}\{{", ".intercalate vals.toList}};\n  }\n};\n\n"
+    let arbBody := if fields.isEmpty then "    static_cast<void>(rng);\n" else ""
+    return s!"template <>\nstruct Codec<{qn}> \{\n  static void encode(std::vector<std::uint8_t>& out, const {qn}& value) \{\n{encBody}  }\n  static std::optional<{qn}> decode(ByteCursor& in) \{\n{decBody}    return {qn}\{{", ".intercalate vals.toList}};\n  }\n  template <class R>\n  static {qn} arbitrary(R& rng) \{\n{arbBody}    return {qn}\{{", ".intercalate arbs.toList}};\n  }\n};\n\n"
   match t.shape with
   | .enum ctors =>
-    return s!"template <>\nstruct Codec<{q}> \{\n  static void encode(std::vector<std::uint8_t>& out, {q} value) \{\n    out.push_back(static_cast<std::uint8_t>(value));\n  }\n  static std::optional<{q}> decode(ByteCursor& in) \{\n    const auto tag = in.read_u8();\n    if (!tag || *tag >= {ctors.size}U) return std::nullopt;\n    return static_cast<{q}>(*tag);\n  }\n};\n\n"
+    return s!"template <>\nstruct Codec<{q}> \{\n  static void encode(std::vector<std::uint8_t>& out, {q} value) \{\n    out.push_back(static_cast<std::uint8_t>(value));\n  }\n  static std::optional<{q}> decode(ByteCursor& in) \{\n    const auto tag = in.read_u8();\n    if (!tag || *tag >= {ctors.size}U) return std::nullopt;\n    return static_cast<{q}>(*tag);\n  }\n  template <class R>\n  static {q} arbitrary(R& rng) \{\n    return static_cast<{q}>(rng.next_u64() % {ctors.size}U);\n  }\n};\n\n"
   | .struct _ fields => structCodec q fields
   | .variant ctors =>
     let mut out := ""
@@ -298,6 +302,7 @@ def mutants (bs : List UInt8) : List (List UInt8) := Id.run do
 def runtime : String := include_str "runtime.hpp"
 
 unsafe def generate (specName : Name) (outDir : System.FilePath) : MetaM Unit := do
+  Styx.Audit.audit specName
   let info ← getConstInfo specName
   let specTy ← whnfR info.type
   unless specTy.isAppOf `Styx.StateMachineSpec do
@@ -370,6 +375,7 @@ unsafe def generate (specName : Name) (outDir : System.FilePath) : MetaM Unit :=
       s!"#pragma once\n\n#include \"{file}_contract.hpp\"\n\n{runtime}\nnamespace styx \{\n\n{codecs}}\n\n" ++
       s!"namespace {ns} \{\n\n" ++
       "struct Trace {\n  spec::Config config{};\n  std::vector<spec::Op> ops;\n};\n\n" ++
+      s!"struct Harness \{\n  using Config = spec::Config;\n  using Op = spec::Op;\n  using Response = spec::Response;\n  using Observable = spec::Observable;\n  using InitError = spec::InitError;\n  static constexpr std::string_view name = \"{file}\";\n};\n\n" ++
       "[[nodiscard]] inline std::optional<Trace> decode_trace(std::span<const std::uint8_t> bytes) {\n  styx::ByteCursor in(bytes);\n  auto config = styx::Codec<spec::Config>::decode(in);\n  if (!config) return std::nullopt;\n  Trace trace{*config, {}};\n  while (!in.at_end()) {\n    auto op = styx::Codec<spec::Op>::decode(in);\n    if (!op) return std::nullopt;\n    trace.ops.push_back(*op);\n  }\n  return trace;\n}\n\n" ++
       "template <Implementation T>\n[[nodiscard]] std::vector<std::uint8_t> execute_trace(const Trace& trace) {\n  std::vector<std::uint8_t> out;\n  auto created = T::create(trace.config);\n  if (!created) {\n    out.push_back(1);\n    styx::Codec<spec::InitError>::encode(out, created.error());\n    return out;\n  }\n  out.push_back(0);\n  T& machine = *created;\n  styx::Codec<spec::Observable>::encode(out, std::as_const(machine).observe());\n  for (const auto& op : trace.ops) {\n    styx::Codec<spec::Response>::encode(out, machine.step(op));\n    styx::Codec<spec::Observable>::encode(out, std::as_const(machine).observe());\n  }\n  return out;\n}\n\n" ++
       "template <Implementation T>\n[[nodiscard]] std::optional<std::vector<std::uint8_t>> run_bytes(std::span<const std::uint8_t> bytes) {\n  auto trace = decode_trace(bytes);\n  if (!trace) return std::nullopt;\n  return execute_trace<T>(*trace);\n}\n\n" ++

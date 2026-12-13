@@ -1,6 +1,7 @@
 #ifndef STYX_HARNESS_RUNTIME_HPP
 #define STYX_HARNESS_RUNTIME_HPP
 
+#include <array>
 #include <concepts>
 #include <cstddef>
 #include <cstdint>
@@ -57,6 +58,18 @@ struct Codec<T> {
     }
     return static_cast<T>(bits);
   }
+
+  template <class R>
+  static T arbitrary(R& rng) {
+    const std::uint64_t pick = rng.next_u64() % 4U;
+    if (pick == 0U) return static_cast<T>(static_cast<U>(rng.next_u64() % 17U));
+    if (pick == 1U) {
+      constexpr std::array<T, 5> edges{T{0}, T{1}, std::numeric_limits<T>::max(),
+                                       std::numeric_limits<T>::min(), static_cast<T>(~U{0})};
+      return edges[static_cast<std::size_t>(rng.next_u64() % edges.size())];
+    }
+    return static_cast<T>(static_cast<U>(rng.next_u64()));
+  }
 };
 
 template <>
@@ -70,6 +83,11 @@ struct Codec<bool> {
     if (!byte || *byte > 1U) return std::nullopt;
     return *byte == 1U;
   }
+
+  template <class R>
+  static bool arbitrary(R& rng) {
+    return (rng.next_u64() & 1U) != 0U;
+  }
 };
 
 template <>
@@ -81,6 +99,12 @@ struct Codec<std::monostate> {
 
   static std::optional<std::monostate> decode(ByteCursor& in) {
     static_cast<void>(in);
+    return std::monostate{};
+  }
+
+  template <class R>
+  static std::monostate arbitrary(R& rng) {
+    static_cast<void>(rng);
     return std::monostate{};
   }
 };
@@ -104,6 +128,12 @@ struct Codec<std::optional<T>> {
     auto inner = Codec<T>::decode(in);
     if (!inner) return std::nullopt;
     return std::optional<T>{std::move(*inner)};
+  }
+
+  template <class R>
+  static std::optional<T> arbitrary(R& rng) {
+    if (rng.next_u64() % 4U == 0U) return std::nullopt;
+    return Codec<T>::arbitrary(rng);
   }
 };
 
@@ -131,6 +161,12 @@ struct Codec<std::expected<T, E>> {
     if (!err) return std::nullopt;
     return std::expected<T, E>{std::unexpect, std::move(*err)};
   }
+
+  template <class R>
+  static std::expected<T, E> arbitrary(R& rng) {
+    if ((rng.next_u64() & 1U) != 0U) return std::expected<T, E>{std::unexpect, Codec<E>::arbitrary(rng)};
+    return std::expected<T, E>{Codec<T>::arbitrary(rng)};
+  }
 };
 
 template <class E>
@@ -152,6 +188,12 @@ struct Codec<std::expected<void, E>> {
     if (!err) return std::nullopt;
     return std::expected<void, E>{std::unexpect, std::move(*err)};
   }
+
+  template <class R>
+  static std::expected<void, E> arbitrary(R& rng) {
+    if ((rng.next_u64() & 1U) != 0U) return std::expected<void, E>{std::unexpect, Codec<E>::arbitrary(rng)};
+    return std::expected<void, E>{};
+  }
 };
 
 template <class... Ts>
@@ -170,6 +212,12 @@ struct Codec<std::variant<Ts...>> {
     return decode_at(*tag, in, std::index_sequence_for<Ts...>{});
   }
 
+  template <class R>
+  static V arbitrary(R& rng) {
+    return arbitrary_at(static_cast<std::size_t>(rng.next_u64() % sizeof...(Ts)), rng,
+                        std::index_sequence_for<Ts...>{});
+  }
+
  private:
   template <std::size_t I>
   static std::optional<V> decode_alt(ByteCursor& in) {
@@ -183,6 +231,18 @@ struct Codec<std::variant<Ts...>> {
     std::optional<V> result;
     static_cast<void>(((tag == I ? (result = decode_alt<I>(in), true) : false) || ...));
     return result;
+  }
+
+  template <class R, std::size_t... I>
+  static V arbitrary_at(std::size_t tag, R& rng, std::index_sequence<I...>) {
+    std::optional<V> result;
+    static_cast<void>(
+        ((tag == I ? (result.emplace(std::in_place_index<I>,
+                                     Codec<std::variant_alternative_t<I, V>>::arbitrary(rng)),
+                      true)
+                   : false) ||
+         ...));
+    return *std::move(result);
   }
 };
 

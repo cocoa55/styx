@@ -24,8 +24,11 @@ file(GLOB_RECURSE STYX_LEAN_SRCS CONFIGURE_DEPENDS
   ${PROJECT_SOURCE_DIR}/Styx/*.lean ${PROJECT_SOURCE_DIR}/StyxTest/*.lean
   ${PROJECT_SOURCE_DIR}/StyxCodegen/*.lean ${PROJECT_SOURCE_DIR}/StyxCodegen/*.hpp)
 set(STYX_IR_DIR ${PROJECT_SOURCE_DIR}/.lake/build/ir)
+set(STYX_ORACLES ring_buffer)
 set(STYX_IR_C
   ${STYX_IR_DIR}/Styx.c
+  ${STYX_IR_DIR}/Styx/Oracle.c
+  ${STYX_IR_DIR}/Styx/Ffi.c
   ${STYX_IR_DIR}/Styx/Lcg.c
   ${STYX_IR_DIR}/Styx/WireCodec.c
   ${STYX_IR_DIR}/Styx/Spec.c
@@ -63,9 +66,6 @@ if(STYX_SANITIZE)
   target_link_options(styx_hardening INTERFACE -fsanitize=address,undefined)
 endif()
 
-add_library(styx_ffi_bridge SHARED ffi/styx_ffi_bridge.c ${STYX_IR_C})
-target_include_directories(styx_ffi_bridge PUBLIC ffi PRIVATE ${LEAN_PREFIX}/include)
-target_link_libraries(styx_ffi_bridge PRIVATE styx_hardening ${LEAN_SHARED})
 set_source_files_properties(${STYX_IR_C} PROPERTIES
   GENERATED ON
   COMPILE_OPTIONS "-w;-ffunction-sections;-fdata-sections")
@@ -76,18 +76,30 @@ else()
   set(STYX_RPATH_LIB "$ORIGIN")
   set(STYX_RPATH_BIN "$ORIGIN/../lib")
 endif()
-set_target_properties(styx_ffi_bridge PROPERTIES
-  C_VISIBILITY_PRESET hidden
-  POSITION_INDEPENDENT_CODE ON
-  BUILD_RPATH ${LEAN_LIBDIR}
-  INSTALL_RPATH "${STYX_RPATH_LIB}")
-if(UNIX AND NOT APPLE)
-  target_link_options(styx_ffi_bridge PRIVATE
-    $<$<NOT:$<BOOL:${STYX_SANITIZE}>>:-Wl,--no-undefined> -Wl,--gc-sections
-    -Wl,--version-script=${PROJECT_SOURCE_DIR}/ffi/styx_ffi_bridge.map)
-  set_property(TARGET styx_ffi_bridge APPEND PROPERTY
-    LINK_DEPENDS ${PROJECT_SOURCE_DIR}/ffi/styx_ffi_bridge.map)
-endif()
+
+function(styx_lean_library name map)
+  add_library(${name} SHARED ffi/styx_ffi_bridge.c ${STYX_IR_C} ${ARGN})
+  target_include_directories(${name} PUBLIC ffi PRIVATE ${LEAN_PREFIX}/include)
+  target_link_libraries(${name} PRIVATE styx_hardening ${LEAN_SHARED})
+  set_target_properties(${name} PROPERTIES
+    C_VISIBILITY_PRESET hidden
+    POSITION_INDEPENDENT_CODE ON
+    BUILD_RPATH ${LEAN_LIBDIR}
+    INSTALL_RPATH "${STYX_RPATH_LIB}")
+  if(UNIX AND NOT APPLE)
+    target_link_options(${name} PRIVATE
+      $<$<NOT:$<BOOL:${STYX_SANITIZE}>>:-Wl,--no-undefined> -Wl,--gc-sections
+      -Wl,--version-script=${PROJECT_SOURCE_DIR}/ffi/${map})
+    set_property(TARGET ${name} APPEND PROPERTY LINK_DEPENDS ${PROJECT_SOURCE_DIR}/ffi/${map})
+  endif()
+endfunction()
+
+styx_lean_library(styx_ffi_bridge styx_ffi_bridge.map)
+
+foreach(oracle IN LISTS STYX_ORACLES)
+  styx_lean_library(styx_oracle_${oracle} styx_oracle.map ffi/styx_oracle.c)
+  target_compile_definitions(styx_oracle_${oracle} PRIVATE STYX_ORACLE=${oracle})
+endforeach()
 
 add_executable(styx_m0 cpp/main.cpp)
 target_compile_options(styx_m0 PRIVATE -Wconversion -Wsign-conversion)
@@ -124,6 +136,53 @@ add_test(NAME m2_mutant_is_caught COMMAND styx_ring_buffer_mutant)
 set_tests_properties(m2_mutant_is_caught PROPERTIES
   PASS_REGULAR_EXPRESSION "styx m2: [1-9][0-9]* mismatch"
   FAIL_REGULAR_EXPRESSION "AddressSanitizer|UndefinedBehaviorSanitizer")
+
+find_program(STYX_CLANG_TIDY NAMES clang-tidy-18 clang-tidy REQUIRED)
+execute_process(COMMAND ${CMAKE_CXX_COMPILER} -print-resource-dir OUTPUT_VARIABLE STYX_CLANG_RESOURCE_DIR
+                OUTPUT_STRIP_TRAILING_WHITESPACE COMMAND_ERROR_IS_FATAL ANY)
+execute_process(COMMAND ${CMAKE_CXX_COMPILER} -print-file-name=libstdc++.so.6 OUTPUT_VARIABLE STYX_LIBSTDCXX
+                OUTPUT_STRIP_TRAILING_WHITESPACE COMMAND_ERROR_IS_FATAL ANY)
+
+add_executable(styx cpp/styx_cli.cpp)
+target_compile_options(styx PRIVATE -Wconversion -Wsign-conversion)
+target_link_libraries(styx PRIVATE styx_hardening)
+target_compile_definitions(styx PRIVATE
+  STYX_SOURCE_DIR="${PROJECT_SOURCE_DIR}"
+  STYX_BUILD_DIR="${CMAKE_BINARY_DIR}"
+  STYX_LAKE="${LAKE}"
+  STYX_CXX="${CMAKE_CXX_COMPILER}"
+  STYX_CLANG_TIDY="${STYX_CLANG_TIDY}"
+  STYX_LEAN_LIBDIR="${LEAN_LIBDIR}"
+  STYX_FUZZER_RT="${STYX_CLANG_RESOURCE_DIR}/lib/linux/libclang_rt.fuzzer-x86_64.a"
+  STYX_LIBSTDCXX="${STYX_LIBSTDCXX}")
+add_dependencies(styx styx_oracle_ring_buffer)
+
+add_executable(styx_oracle_abi_test cpp/oracle_abi_test.cpp ${STYX_GEN_HPP})
+target_include_directories(styx_oracle_abi_test PRIVATE cpp ${STYX_GEN_DIR})
+target_compile_options(styx_oracle_abi_test PRIVATE -stdlib=libc++ -Wconversion -Wsign-conversion)
+target_link_options(styx_oracle_abi_test PRIVATE -stdlib=libc++)
+target_link_libraries(styx_oracle_abi_test PRIVATE styx_hardening styx_oracle_ring_buffer)
+
+set(STYX_CHECK_RB check Styx.RingBuffer.spec --impl ${PROJECT_SOURCE_DIR}/cpp/ring_buffer.hpp
+    --type styx::ring_buffer::RingBuffer)
+add_test(NAME m3_oracle_abi COMMAND styx_oracle_abi_test)
+add_test(NAME m3_check_prng COMMAND styx ${STYX_CHECK_RB} --runs 3000 --work ${CMAKE_BINARY_DIR}/m3/prng)
+add_test(NAME m3_check_prng_mutant_shrinks COMMAND styx ${STYX_CHECK_RB} -D STYX_M2_MUTANT
+         --runs 3000 --work ${CMAKE_BINARY_DIR}/m3/mutant)
+add_test(NAME m3_check_ub_mutant_shrinks COMMAND styx ${STYX_CHECK_RB} -D STYX_M3_UB_MUTANT
+         --runs 3000 --work ${CMAKE_BINARY_DIR}/m3/ub)
+add_test(NAME m3_check_libfuzzer COMMAND styx ${STYX_CHECK_RB} --backend libfuzzer --runs 20000
+         --work ${CMAKE_BINARY_DIR}/m3/fuzz)
+add_test(NAME m3_check_libfuzzer_mutant_shrinks COMMAND styx ${STYX_CHECK_RB} -D STYX_M2_MUTANT
+         --backend libfuzzer --runs 200000 --work ${CMAKE_BINARY_DIR}/m3/fuzz_mutant)
+set_tests_properties(m3_check_prng m3_check_libfuzzer PROPERTIES
+  PASS_REGULAR_EXPRESSION "styx gate 4/4 differential fuzz: ok")
+set_tests_properties(m3_check_prng_mutant_shrinks m3_check_libfuzzer_mutant_shrinks PROPERTIES
+  PASS_REGULAR_EXPRESSION "shrunk to 2 op\\(s\\).*minimal trace 0100000000000000000000000000000000000000000000000000 ")
+set_tests_properties(m3_check_ub_mutant_shrinks PROPERTIES
+  PASS_REGULAR_EXPRESSION "exit 78, [0-9]+ ops -> shrunk to 1 op\\(s\\).*minimal trace 010000000000000000ffffffffffffff7f ")
+set_tests_properties(m3_check_prng m3_check_prng_mutant_shrinks m3_check_ub_mutant_shrinks
+  m3_check_libfuzzer m3_check_libfuzzer_mutant_shrinks PROPERTIES RUN_SERIAL ON TIMEOUT 600)
 
 include(GNUInstallDirs)
 install(TARGETS styx_m0 RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})

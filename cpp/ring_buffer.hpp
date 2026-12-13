@@ -24,7 +24,11 @@ class RingBuffer {
 #else
       if (items_.size() >= capacity_) return std::unexpected(RingBufferError::full);
 #endif
+#ifdef STYX_M3_UB_MUTANT
+      items_.push_back(push->value + 1 - 1);
+#else
       items_.push_back(push->value);
+#endif
       return 0;
     }
     if (std::holds_alternative<OpPop>(op)) {

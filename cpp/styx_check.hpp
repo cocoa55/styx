@@ -1,0 +1,535 @@
+#pragma once
+
+#include "styx_ffi_bridge.h"
+
+#include <fcntl.h>
+#include <spawn.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+#include <algorithm>
+#include <charconv>
+#include <cstddef>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <fstream>
+#include <iterator>
+#include <optional>
+#include <span>
+#include <string>
+#include <string_view>
+#include <utility>
+#include <vector>
+
+#if defined(STYX_SANITIZED)
+#include <sanitizer/common_interface_defs.h>
+#endif
+
+extern "C" char** environ;
+
+namespace styx::check {
+
+using Bytes = std::vector<std::uint8_t>;
+using Segments = std::vector<Bytes>;
+
+inline constexpr int kPass = 0;
+inline constexpr int kMismatch = 1;
+inline constexpr int kOracleError = 2;
+inline constexpr int kUsage = 64;
+
+class SplitMix64 {
+ public:
+  explicit SplitMix64(std::uint64_t seed) noexcept : state_(seed) {}
+
+  std::uint64_t next_u64() noexcept {
+    std::uint64_t z = (state_ += 0x9e3779b97f4a7c15ULL);
+    z = (z ^ (z >> 30U)) * 0xbf58476d1ce4e5b9ULL;
+    z = (z ^ (z >> 27U)) * 0x94d049bb133111ebULL;
+    return z ^ (z >> 31U);
+  }
+
+ private:
+  std::uint64_t state_;
+};
+
+class ByteRng {
+ public:
+  explicit ByteRng(std::span<const std::uint8_t> bytes) noexcept : bytes_(bytes) {}
+
+  std::uint64_t next_u64() noexcept {
+    std::uint64_t v = 0;
+    for (unsigned i = 0; i < 8U && pos_ < bytes_.size(); ++i) {
+      v |= static_cast<std::uint64_t>(bytes_[pos_++]) << (8U * i);
+    }
+    return v;
+  }
+
+  [[nodiscard]] bool exhausted() const noexcept { return pos_ >= bytes_.size(); }
+
+ private:
+  std::span<const std::uint8_t> bytes_;
+  std::size_t pos_ = 0;
+};
+
+template <class H>
+struct Trace {
+  typename H::Config config{};
+  std::vector<typename H::Op> ops;
+};
+
+template <class T>
+void append(Bytes& out, const T& value) {
+  Codec<T>::encode(out, value);
+}
+
+template <class H>
+[[nodiscard]] Bytes encode_trace(const Trace<H>& trace) {
+  Bytes out;
+  append(out, trace.config);
+  for (const auto& op : trace.ops) append(out, op);
+  return out;
+}
+
+template <class H>
+[[nodiscard]] std::optional<Trace<H>> decode_trace(std::span<const std::uint8_t> bytes) {
+  ByteCursor in(bytes);
+  auto config = Codec<typename H::Config>::decode(in);
+  if (!config) return std::nullopt;
+  Trace<H> trace{*config, {}};
+  while (!in.at_end()) {
+    auto op = Codec<typename H::Op>::decode(in);
+    if (!op) return std::nullopt;
+    trace.ops.push_back(*op);
+  }
+  return trace;
+}
+
+template <class H, class R>
+[[nodiscard]] Trace<H> arbitrary_trace(R& rng, std::size_t max_ops) {
+  Trace<H> trace{Codec<typename H::Config>::arbitrary(rng), {}};
+  const std::size_t n = max_ops == 0 ? 0 : static_cast<std::size_t>(rng.next_u64() % (max_ops + 1));
+  for (std::size_t i = 0; i < n; ++i) trace.ops.push_back(Codec<typename H::Op>::arbitrary(rng));
+  return trace;
+}
+
+template <class H, class Impl>
+[[nodiscard]] Segments run_impl(const Trace<H>& trace) {
+  Segments segs;
+  Bytes head;
+  auto created = Impl::create(trace.config);
+  if (!created) {
+    head.push_back(1);
+    append(head, created.error());
+    segs.push_back(std::move(head));
+    return segs;
+  }
+  head.push_back(0);
+  Impl& machine = *created;
+  append(head, std::as_const(machine).observe());
+  segs.push_back(std::move(head));
+  for (const auto& op : trace.ops) {
+    Bytes seg;
+    append(seg, machine.step(op));
+    append(seg, std::as_const(machine).observe());
+    segs.push_back(std::move(seg));
+  }
+  return segs;
+}
+
+class OracleHandle {
+ public:
+  OracleHandle() = default;
+  OracleHandle(const OracleHandle&) = delete;
+  OracleHandle& operator=(const OracleHandle&) = delete;
+  ~OracleHandle() {
+    if (live_) styx_oracle_free(handle_);
+  }
+
+  std::int32_t init(const Bytes& cfg) {
+    const std::int32_t status = styx_oracle_init(cfg.data(), cfg.size(), &handle_);
+    live_ = status == STYX_OK || status == STYX_INIT_REJECTED;
+    return status;
+  }
+
+  std::int32_t step(const Bytes& op, Bytes& out) {
+    return call(out, [&](std::uint8_t* buf, std::size_t* len) {
+      return styx_oracle_step(handle_, op.data(), op.size(), buf, len);
+    });
+  }
+
+  std::int32_t observe(Bytes& out) {
+    return call(out, [&](std::uint8_t* buf, std::size_t* len) { return styx_oracle_observe(handle_, buf, len); });
+  }
+
+ private:
+  template <class F>
+  static std::int32_t call(Bytes& out, F f) {
+    Bytes buf(64);
+    for (;;) {
+      std::size_t len = buf.size();
+      const std::int32_t status = f(buf.data(), &len);
+      if (status == STYX_ERR_BUF_TOO_SMALL && len > buf.size()) {
+        buf.resize(len);
+        continue;
+      }
+      if (status == STYX_OK) out.insert(out.end(), buf.begin(), buf.begin() + static_cast<std::ptrdiff_t>(len));
+      return status;
+    }
+  }
+
+  std::uint64_t handle_ = 0;
+  bool live_ = false;
+};
+
+template <class H>
+[[nodiscard]] std::optional<Segments> run_oracle(const Trace<H>& trace) {
+  styx_oracle_runtime_init();
+  Segments segs;
+  OracleHandle oracle;
+  Bytes cfg;
+  append(cfg, trace.config);
+  const std::int32_t status = oracle.init(cfg);
+  if (status != STYX_OK && status != STYX_INIT_REJECTED) return std::nullopt;
+  Bytes head{status == STYX_OK ? std::uint8_t{0} : std::uint8_t{1}};
+  if (oracle.observe(head) != STYX_OK) return std::nullopt;
+  segs.push_back(std::move(head));
+  if (status == STYX_INIT_REJECTED) return segs;
+  for (const auto& op : trace.ops) {
+    Bytes encoded;
+    append(encoded, op);
+    Bytes seg;
+    if (oracle.step(encoded, seg) != STYX_OK || oracle.observe(seg) != STYX_OK) return std::nullopt;
+    segs.push_back(std::move(seg));
+  }
+  return segs;
+}
+
+struct Verdict {
+  int code = kPass;
+  std::size_t step = 0;
+};
+
+inline Bytes g_current;
+inline std::string g_artifact = "styx-failure.trace";
+
+inline void write_file(const std::string& path, const Bytes& bytes) {
+  std::ofstream out(path, std::ios::binary | std::ios::trunc);
+  out.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+}
+
+[[nodiscard]] inline std::optional<Bytes> read_file(const std::string& path) {
+  std::ifstream in(path, std::ios::binary);
+  if (!in) return std::nullopt;
+  return Bytes(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+}
+
+inline void dump_current() {
+  const int fd = ::open(g_artifact.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+  if (fd < 0) return;
+  std::size_t off = 0;
+  while (off < g_current.size()) {
+    const ssize_t n = ::write(fd, g_current.data() + off, g_current.size() - off);
+    if (n <= 0) break;
+    off += static_cast<std::size_t>(n);
+  }
+  ::close(fd);
+}
+
+template <class H, class Impl>
+[[nodiscard]] Verdict judge(const Trace<H>& trace) {
+  g_current = encode_trace(trace);
+  const auto oracle = run_oracle(trace);
+  if (!oracle) return {kOracleError, 0};
+  const Segments impl = run_impl<H, Impl>(trace);
+  const std::size_t n = std::min(impl.size(), oracle->size());
+  for (std::size_t i = 0; i < n; ++i) {
+    if (impl[i] != (*oracle)[i]) return {kMismatch, i};
+  }
+  if (impl.size() != oracle->size()) return {kMismatch, n};
+  return {kPass, 0};
+}
+
+inline std::string hex(const Bytes& bytes) {
+  std::string out;
+  constexpr std::string_view digits = "0123456789abcdef";
+  for (const std::uint8_t b : bytes) {
+    out.push_back(digits[b >> 4U]);
+    out.push_back(digits[b & 0xfU]);
+  }
+  return out;
+}
+
+[[nodiscard]] inline int replay_out_of_process(const std::string& path) {
+  posix_spawn_file_actions_t actions;
+  posix_spawn_file_actions_init(&actions);
+  posix_spawn_file_actions_addopen(&actions, STDOUT_FILENO, "/dev/null", O_WRONLY, 0);
+  posix_spawn_file_actions_addopen(&actions, STDERR_FILENO, "/dev/null", O_WRONLY, 0);
+  std::string self = "/proc/self/exe";
+  std::string flag = "--replay-trace";
+  std::string arg = path;
+  std::vector<char*> argv{self.data(), flag.data(), arg.data(), nullptr};
+  pid_t pid = 0;
+  const int rc = posix_spawn(&pid, self.c_str(), &actions, nullptr, argv.data(), environ);
+  posix_spawn_file_actions_destroy(&actions);
+  if (rc != 0) return -1;
+  int status = 0;
+  if (waitpid(pid, &status, 0) != pid) return -1;
+  if (WIFEXITED(status)) return WEXITSTATUS(status);
+  return 128 + WTERMSIG(status);
+}
+
+template <class H, class Impl>
+class Shrinker {
+ public:
+  Shrinker(Trace<H> trace, int code, std::string scratch)
+      : best_(std::move(trace)), code_(code), scratch_(std::move(scratch)) {}
+
+  [[nodiscard]] const Trace<H>& run(std::size_t divergence) {
+    phase_truncate(divergence);
+    for (int round = 0; round < 4; ++round) {
+      const Bytes before = encode_trace(best_);
+      phase_config();
+      phase_ddmin();
+      phase_payloads();
+      if (encode_trace(best_) == before) break;
+    }
+    return best_;
+  }
+
+  [[nodiscard]] std::size_t candidates() const noexcept { return tried_; }
+
+ private:
+  bool fails(const Trace<H>& t) {
+    ++tried_;
+    write_file(scratch_, encode_trace(t));
+    return replay_out_of_process(scratch_) == code_;
+  }
+
+  bool accept(const Trace<H>& t) {
+    if (!fails(t)) return false;
+    best_ = t;
+    return true;
+  }
+
+  void phase_truncate(std::size_t divergence) {
+    if (code_ == kMismatch) {
+      if (divergence < best_.ops.size()) {
+        Trace<H> t = best_;
+        t.ops.resize(divergence);
+        static_cast<void>(accept(t));
+      }
+      return;
+    }
+    std::size_t lo = 0;
+    std::size_t hi = best_.ops.size();
+    while (lo < hi) {
+      const std::size_t mid = lo + (hi - lo) / 2;
+      Trace<H> t = best_;
+      t.ops.resize(mid);
+      if (fails(t)) {
+        hi = mid;
+      } else {
+        lo = mid + 1;
+      }
+    }
+    Trace<H> t = best_;
+    t.ops.resize(lo);
+    static_cast<void>(accept(t));
+  }
+
+  template <class T, class Rebuild>
+  void shrink_bytes(const T& value, Rebuild rebuild) {
+    Bytes bytes;
+    append(bytes, value);
+    for (std::size_t i = 0; i < bytes.size(); ++i) {
+      std::uint32_t lo = 0;
+      std::uint32_t hi = bytes[i];
+      while (lo < hi) {
+        const std::uint32_t mid = lo + (hi - lo) / 2;
+        Bytes cand = bytes;
+        cand[i] = static_cast<std::uint8_t>(mid);
+        const auto decoded = decode_all<T>(cand);
+        if (decoded && rebuild(*decoded)) {
+          bytes = cand;
+          hi = mid;
+        } else {
+          lo = mid + 1;
+        }
+      }
+    }
+  }
+
+  void phase_config() {
+    shrink_bytes(best_.config, [this](const typename H::Config& c) {
+      Trace<H> t = best_;
+      t.config = c;
+      return accept(t);
+    });
+  }
+
+  void phase_ddmin() {
+    std::size_t n = 2;
+    while (best_.ops.size() >= 2) {
+      const std::size_t len = best_.ops.size();
+      const std::size_t chunk = (len + n - 1) / n;
+      bool reduced = false;
+      for (std::size_t start = 0; start < len && !reduced; start += chunk) {
+        Trace<H> t = best_;
+        const auto first = t.ops.begin() + static_cast<std::ptrdiff_t>(start);
+        const auto last = t.ops.begin() + static_cast<std::ptrdiff_t>(std::min(len, start + chunk));
+        t.ops.erase(first, last);
+        if (accept(t)) {
+          n = std::max<std::size_t>(n - 1, 2);
+          reduced = true;
+        }
+      }
+      if (!reduced) {
+        if (n >= len) break;
+        n = std::min(len, n * 2);
+      }
+    }
+    if (best_.ops.size() == 1) {
+      Trace<H> t = best_;
+      t.ops.clear();
+      static_cast<void>(accept(t));
+    }
+  }
+
+  void phase_payloads() {
+    for (std::size_t i = 0; i < best_.ops.size(); ++i) {
+      shrink_bytes(best_.ops[i], [this, i](const typename H::Op& op) {
+        Trace<H> t = best_;
+        t.ops[i] = op;
+        return accept(t);
+      });
+    }
+  }
+
+  Trace<H> best_;
+  int code_;
+  std::string scratch_;
+  std::size_t tried_ = 0;
+};
+
+template <class H, class Impl>
+int shrink_and_report(const Bytes& original, const std::string& out_path) {
+  const auto trace = decode_trace<H>(original);
+  if (!trace) {
+    std::fprintf(stderr, "styx shrink: artifact is not a valid trace\n");
+    return kUsage;
+  }
+  const std::string scratch = out_path + ".candidate";
+  write_file(scratch, original);
+  const int code = replay_out_of_process(scratch);
+  if (code == kPass) {
+    std::fprintf(stderr, "styx shrink: failure did not reproduce out of process\n");
+    std::remove(scratch.c_str());
+    return kMismatch;
+  }
+  std::size_t divergence = trace->ops.size();
+  if (code == kMismatch) divergence = judge<H, Impl>(*trace).step;
+  Shrinker<H, Impl> shrinker(*trace, code, scratch);
+  const Trace<H>& best = shrinker.run(divergence);
+  const Bytes shrunk = encode_trace(best);
+  write_file(out_path, shrunk);
+  std::remove(scratch.c_str());
+  std::printf("styx shrink: exit %d, %zu ops -> shrunk to %zu op(s) after %zu candidates\n", code,
+              trace->ops.size(), best.ops.size(), shrinker.candidates());
+  std::printf("styx shrink: minimal trace %s written to %s\n", hex(shrunk).c_str(), out_path.c_str());
+  return code;
+}
+
+[[nodiscard]] inline std::optional<std::uint64_t> parse_u64(std::string_view s) {
+  std::uint64_t v = 0;
+  const auto* end = s.data() + s.size();
+  const auto [ptr, ec] = std::from_chars(s.data(), end, v);
+  if (ec != std::errc{} || ptr != end) return std::nullopt;
+  return v;
+}
+
+template <class H, class Impl>
+int replay(const std::string& path) {
+  const auto bytes = read_file(path);
+  if (!bytes) return kUsage;
+  const auto trace = decode_trace<H>(*bytes);
+  if (!trace) return kUsage;
+  const Verdict v = judge<H, Impl>(*trace);
+  if (v.code == kMismatch) std::printf("styx replay: divergence at step %zu\n", v.step);
+  if (v.code == kOracleError) std::printf("styx replay: oracle error\n");
+  return v.code;
+}
+
+template <class H, class Impl>
+int main(int argc, char** argv) {
+  std::vector<std::string_view> args(argv + 1, argv + argc);
+  std::uint64_t seed = 0;
+  std::uint64_t runs = 10000;
+  std::uint64_t max_ops = 64;
+  std::optional<std::string> replay_path;
+  std::optional<std::string> shrink_path;
+  for (std::size_t i = 0; i < args.size(); ++i) {
+    const std::string_view a = args[i];
+    const bool has_value = i + 1 < args.size();
+    if (a == "--replay-trace" && has_value) {
+      replay_path = std::string(args[++i]);
+    } else if (a == "--shrink" && has_value) {
+      shrink_path = std::string(args[++i]);
+    } else if (a == "--artifact" && has_value) {
+      g_artifact = std::string(args[++i]);
+    } else if ((a == "--seed" || a == "--runs" || a == "--max-ops") && has_value) {
+      const auto v = parse_u64(args[++i]);
+      if (!v) return kUsage;
+      (a == "--seed" ? seed : a == "--runs" ? runs : max_ops) = *v;
+    } else {
+      std::fprintf(stderr, "usage: [--seed N] [--runs N] [--max-ops N] [--artifact FILE] "
+                           "[--replay-trace FILE] [--shrink FILE]\n");
+      return kUsage;
+    }
+  }
+#if defined(STYX_SANITIZED)
+  __sanitizer_set_death_callback(dump_current);
+#endif
+  if (replay_path) return replay<H, Impl>(*replay_path);
+  if (shrink_path) {
+    const auto bytes = read_file(*shrink_path);
+    if (!bytes) return kUsage;
+    return shrink_and_report<H, Impl>(*bytes, *shrink_path + ".min");
+  }
+  SplitMix64 rng(seed);
+  for (std::uint64_t run = 0; run < runs; ++run) {
+    const Trace<H> trace = arbitrary_trace<H>(rng, static_cast<std::size_t>(max_ops));
+    const Verdict v = judge<H, Impl>(trace);
+    if (v.code == kPass) continue;
+    write_file(g_artifact, g_current);
+    std::printf("styx check: %s at run %llu, step %zu (seed %llu); trace written to %s\n",
+                v.code == kMismatch ? "divergence" : "oracle error", static_cast<unsigned long long>(run),
+                v.step, static_cast<unsigned long long>(seed), g_artifact.c_str());
+    if (v.code != kMismatch) return v.code;
+    return shrink_and_report<H, Impl>(g_current, g_artifact + ".min");
+  }
+  std::printf("styx check: %llu traces, %s matches the Lean oracle\n", static_cast<unsigned long long>(runs),
+              std::string(H::name).c_str());
+  return kPass;
+}
+
+#if defined(STYX_LIBFUZZER)
+template <class H, class Impl>
+int fuzz_one(const std::uint8_t* data, std::size_t size, std::size_t max_ops) {
+  ByteRng rng(std::span<const std::uint8_t>(data, size));
+  Trace<H> trace{Codec<typename H::Config>::arbitrary(rng), {}};
+  while (!rng.exhausted() && trace.ops.size() < max_ops) trace.ops.push_back(Codec<typename H::Op>::arbitrary(rng));
+  if (const char* convert = std::getenv("STYX_CONVERT_TO")) {
+    write_file(convert, encode_trace(trace));
+    return 0;
+  }
+  const Verdict v = judge<H, Impl>(trace);
+  if (v.code != kPass) {
+    std::fprintf(stderr, "styx fuzz: %s at step %zu\n", v.code == kMismatch ? "divergence" : "oracle error", v.step);
+    std::abort();
+  }
+  return 0;
+}
+#endif
+
+}
