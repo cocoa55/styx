@@ -1,0 +1,106 @@
+module
+
+public import Styx.Spec
+
+@[expose] public section
+
+namespace Styx.Explain
+
+open WireCodec
+
+variable {Config State Op Response Observable InitErr : Type}
+  [WireCodec Config] [WireCodec Op] [WireCodec Response] [WireCodec Observable] [WireCodec InitErr]
+
+def fmt {α : Type} [Repr α] (x : α) : String := (repr x).pretty 100000
+
+def decodeOps : Nat → List UInt8 → Except String (List Op)
+  | _, [] => .ok []
+  | 0, _ => .error "trace too long"
+  | fuel + 1, bs =>
+    match decode (α := Op) bs with
+    | .error e => .error e
+    | .ok (op, rest) => (decodeOps fuel rest).map (op :: ·)
+
+inductive Outcome (Response Observable InitErr : Type) where
+  | rejected (e : InitErr)
+  | started (obs : Observable) (steps : List (Response × Observable))
+
+def runSpec (spec : StateMachineSpec Config State Op Response Observable InitErr)
+    (c : Config) (ops : List Op) : Outcome Response Observable InitErr :=
+  match spec.init c with
+  | .error e => .rejected e
+  | .ok s =>
+    let rec go : State → List Op → List (Response × Observable)
+      | _, [] => []
+      | s, op :: rest =>
+        let (s', r) := spec.step s op
+        (r, spec.observe s') :: go s' rest
+    .started (spec.observe s) (go s ops)
+
+def decodeSteps : Nat → List UInt8 → List (Response × Observable)
+  | 0, _ => []
+  | n + 1, bs =>
+    match decode (α := Response) bs with
+    | .error _ => []
+    | .ok (r, rest) =>
+      match decode (α := Observable) rest with
+      | .error _ => []
+      | .ok (o, rest') => (r, o) :: decodeSteps n rest'
+
+def decodeImpl (n : Nat) : List UInt8 → Option (Outcome Response Observable InitErr)
+  | 1 :: bs =>
+    match decode (α := InitErr) bs with
+    | .ok (e, _) => some (.rejected e)
+    | .error _ => none
+  | 0 :: bs =>
+    match decode (α := Observable) bs with
+    | .ok (o, rest) => some (.started o (decodeSteps n rest))
+    | .error _ => none
+  | _ => none
+
+variable [Repr Config] [Repr Op] [Repr Response] [Repr Observable] [Repr InitErr]
+
+def describe (o : Outcome Response Observable InitErr) : String :=
+  match o with
+  | .rejected e => s!"init rejected {fmt e}"
+  | .started obs _ => s!"observe {fmt obs}"
+
+def stepLine (r : Response) (o : Observable) : String := s!"{fmt r}, observe {fmt o}"
+
+def explain (spec : StateMachineSpec Config State Op Response Observable InitErr)
+    (trace impl : List UInt8) : String := Id.run do
+  let .ok (c, rest) := decode (α := Config) trace | return "styx explain: cannot decode config\n"
+  let .ok ops := decodeOps (Op := Op) trace.length rest | return "styx explain: cannot decode ops\n"
+  let expected := runSpec spec c ops
+  let actual : Option (Outcome Response Observable InitErr) :=
+    if impl.isEmpty then none else decodeImpl ops.length impl
+  let implNote := if impl.isEmpty then "  (implementation produced no transcript)\n" else ""
+  let mut out := s!"config {fmt c}\n{implNote}"
+  let initSame := match expected, actual with
+    | .rejected e, some (.rejected e') => encode e == encode e'
+    | .started o _, some (.started o' _) => encode o == encode o'
+    | _, _ => false
+  out := out ++ s!"init  spec  {describe expected}\n"
+  if let some a := actual then
+    out := out ++ s!"      impl  {describe a}{if initSame then "" else "   <-- diverges"}\n"
+  let .started _ specSteps := expected | return out
+  let implSteps := match actual with
+    | some (.started _ ss) => ss
+    | _ => []
+  let mut diverged := actual.isSome && !initSame
+  for ((op, (r, o)), i) in (ops.zip specSteps).zipIdx do
+    out := out ++ s!"op {i + 1}  {fmt op}\n"
+    out := out ++ s!"      spec  {stepLine r o}\n"
+    match implSteps[i]? with
+    | some (r', o') =>
+      let same := encode r == encode r' && encode o == encode o'
+      let mark := if !same && !diverged then "   <-- diverges" else ""
+      if !same then diverged := true
+      out := out ++ s!"      impl  {stepLine r' o'}{mark}\n"
+    | none =>
+      if actual.isSome && !diverged then
+        out := out ++ "      impl  (no output: crashed or threw here)   <-- diverges\n"
+        diverged := true
+  return out
+
+end Styx.Explain

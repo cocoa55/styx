@@ -12,6 +12,7 @@ if(NOT CMAKE_BUILD_TYPE)
 endif()
 
 option(STYX_SANITIZE "Build with ASan/UBSan (-fno-sanitize-recover=all)" OFF)
+option(STYX_UPSTREAM "Fetch pinned upstream C++ libraries and check them against their specs" ON)
 
 find_program(LAKE lake REQUIRED)
 find_program(LEAN lean REQUIRED)
@@ -24,27 +25,29 @@ file(GLOB_RECURSE STYX_LEAN_SRCS CONFIGURE_DEPENDS
   ${PROJECT_SOURCE_DIR}/Styx/*.lean ${PROJECT_SOURCE_DIR}/StyxTest/*.lean
   ${PROJECT_SOURCE_DIR}/StyxCodegen/*.lean ${PROJECT_SOURCE_DIR}/StyxCodegen/*.hpp)
 set(STYX_IR_DIR ${PROJECT_SOURCE_DIR}/.lake/build/ir)
-set(STYX_ORACLES ring_buffer order_book)
-set(STYX_IR_C
-  ${STYX_IR_DIR}/Styx.c
-  ${STYX_IR_DIR}/Styx/Oracle.c
-  ${STYX_IR_DIR}/Styx/Ffi.c
-  ${STYX_IR_DIR}/Styx/Lcg.c
-  ${STYX_IR_DIR}/Styx/WireCodec.c
-  ${STYX_IR_DIR}/Styx/Spec.c
-  ${STYX_IR_DIR}/Styx/RingBuffer.c
-  ${STYX_IR_DIR}/Styx/OrderBook.c)
+set(STYX_SPECS Styx.RingBuffer Styx.OrderBook Styx.Upstream.SpscQueue Styx.Upstream.LruCache)
 set(STYX_GEN_DIR ${CMAKE_BINARY_DIR}/gen)
-set(STYX_GEN_HPP
-  ${STYX_GEN_DIR}/ring_buffer_contract.hpp
-  ${STYX_GEN_DIR}/ring_buffer_harness.hpp
-  ${STYX_GEN_DIR}/order_book_contract.hpp
-  ${STYX_GEN_DIR}/order_book_harness.hpp)
+set(STYX_IR_C)
+foreach(mod IN ITEMS Styx Styx.Oracle Styx.Explain Styx.Ffi Styx.Lcg Styx.WireCodec Styx.Spec ${STYX_SPECS})
+  string(REPLACE "." "/" path ${mod})
+  list(APPEND STYX_IR_C ${STYX_IR_DIR}/${path}.c)
+endforeach()
+set(STYX_ORACLES)
+set(STYX_GEN_HPP)
+set(STYX_CODEGEN_COMMANDS)
+foreach(mod IN LISTS STYX_SPECS)
+  string(REGEX REPLACE "^.*\\." "" base ${mod})
+  string(REGEX REPLACE "([^_])([A-Z])" "\\1_\\2" snake ${base})
+  string(REGEX REPLACE "([^_])([A-Z])" "\\1_\\2" snake ${snake})
+  string(TOLOWER ${snake} snake)
+  list(APPEND STYX_ORACLES ${snake})
+  list(APPEND STYX_GEN_HPP ${STYX_GEN_DIR}/${snake}_contract.hpp ${STYX_GEN_DIR}/${snake}_harness.hpp)
+  list(APPEND STYX_CODEGEN_COMMANDS COMMAND ${LAKE} exe styx-codegen ${mod}.spec ${STYX_GEN_DIR})
+endforeach()
 add_custom_command(
   OUTPUT ${STYX_IR_C} ${STYX_GEN_HPP}
   COMMAND ${LAKE} build
-  COMMAND ${LAKE} exe styx-codegen Styx.RingBuffer.spec ${STYX_GEN_DIR}
-  COMMAND ${LAKE} exe styx-codegen Styx.OrderBook.spec ${STYX_GEN_DIR}
+  ${STYX_CODEGEN_COMMANDS}
   WORKING_DIRECTORY ${PROJECT_SOURCE_DIR}
   DEPENDS ${PROJECT_SOURCE_DIR}/Styx.lean ${STYX_LEAN_SRCS}
           ${PROJECT_SOURCE_DIR}/lakefile.toml ${PROJECT_SOURCE_DIR}/lean-toolchain
@@ -168,7 +171,9 @@ target_compile_definitions(styx PRIVATE
   STYX_LEAN_LIBDIR="${LEAN_LIBDIR}"
   STYX_FUZZER_RT="${STYX_CLANG_RESOURCE_DIR}/lib/linux/libclang_rt.fuzzer-x86_64.a"
   STYX_LIBSTDCXX="${STYX_LIBSTDCXX}")
-add_dependencies(styx styx_oracle_ring_buffer styx_oracle_order_book)
+foreach(oracle IN LISTS STYX_ORACLES)
+  add_dependencies(styx styx_oracle_${oracle})
+endforeach()
 
 add_executable(styx_oracle_abi_test cpp/oracle_abi_test.cpp ${STYX_GEN_HPP})
 target_include_directories(styx_oracle_abi_test PRIVATE cpp ${STYX_GEN_DIR})
@@ -184,6 +189,8 @@ add_test(NAME m3_check_prng_mutant_shrinks COMMAND styx ${STYX_CHECK_RB} -D STYX
          --runs 3000 --work ${CMAKE_BINARY_DIR}/m3/mutant)
 add_test(NAME m3_check_ub_mutant_shrinks COMMAND styx ${STYX_CHECK_RB} -D STYX_M3_UB_MUTANT
          --runs 3000 --work ${CMAKE_BINARY_DIR}/m3/ub)
+add_test(NAME m3_check_throw_mutant_explains COMMAND styx ${STYX_CHECK_RB} -D STYX_M3_THROW_MUTANT
+         --runs 3000 --work ${CMAKE_BINARY_DIR}/m3/throw)
 add_test(NAME m3_check_libfuzzer COMMAND styx ${STYX_CHECK_RB} --backend libfuzzer --runs 20000
          --work ${CMAKE_BINARY_DIR}/m3/fuzz)
 add_test(NAME m3_check_libfuzzer_mutant_shrinks COMMAND styx ${STYX_CHECK_RB} -D STYX_M2_MUTANT
@@ -192,6 +199,8 @@ set_tests_properties(m3_check_prng m3_check_libfuzzer PROPERTIES
   PASS_REGULAR_EXPRESSION "styx gate 4/4 differential fuzz: ok")
 set_tests_properties(m3_check_prng_mutant_shrinks m3_check_libfuzzer_mutant_shrinks PROPERTIES
   PASS_REGULAR_EXPRESSION "shrunk to 2 op\\(s\\).*minimal trace 0100000000000000000000000000000000000000000000000000 ")
+set_tests_properties(m3_check_throw_mutant_explains PROPERTIES
+  PASS_REGULAR_EXPRESSION "implementation threw std::logic_error: mutant.*exit 79, [0-9]+ ops -> shrunk to 3 op\\(s\\).*op 3  Op.pop\n      spec  Except.ok 0, observe [^\n]*\n      impl  \\(no output: crashed or threw here\\)   <-- diverges")
 set_tests_properties(m3_check_ub_mutant_shrinks PROPERTIES
   PASS_REGULAR_EXPRESSION "exit 78, [0-9]+ ops -> shrunk to 1 op\\(s\\).*minimal trace 010000000000000000ffffffffffffff7f ")
 set(STYX_CHECK_OB check Styx.OrderBook.spec --impl ${PROJECT_SOURCE_DIR}/cpp/order_book.hpp
@@ -211,9 +220,30 @@ set_tests_properties(m4_check_prng m4_check_libfuzzer PROPERTIES
   PASS_REGULAR_EXPRESSION "styx gate 4/4 differential fuzz: ok")
 set_tests_properties(m4_check_mutant_shrinks PROPERTIES
   PASS_REGULAR_EXPRESSION "styx shrink: exit 1, [0-9]+ ops -> shrunk to [1-4] op\\(s\\)")
-set_tests_properties(m3_check_prng m3_check_prng_mutant_shrinks m3_check_ub_mutant_shrinks
+set_tests_properties(m3_check_prng m3_check_prng_mutant_shrinks m3_check_ub_mutant_shrinks m3_check_throw_mutant_explains
   m3_check_libfuzzer m3_check_libfuzzer_mutant_shrinks m4_check_prng m4_check_libfuzzer
   m4_check_mutant_shrinks PROPERTIES RUN_SERIAL ON TIMEOUT 600)
+
+if(STYX_UPSTREAM)
+  set(STYX_UPSTREAM_INC ${CMAKE_BINARY_DIR}/upstream/include)
+  set(STYX_RAW https://raw.githubusercontent.com)
+  file(DOWNLOAD ${STYX_RAW}/rigtorp/SPSCQueue/cd49c7cb430fbb298d981c1793c0d46348c4c9d5/include/rigtorp/SPSCQueue.h
+       ${STYX_UPSTREAM_INC}/rigtorp/SPSCQueue.h
+       EXPECTED_HASH SHA256=206b58bf70d62da689a8dcd0063a3f64e09548d8357d2189e34cde6c1c1b3b2d TLS_VERIFY ON)
+  file(DOWNLOAD ${STYX_RAW}/lamerman/cpp-lru-cache/de1c4a03569bf3bd540e7f55ab5c2961411dbe22/include/lrucache.hpp
+       ${STYX_UPSTREAM_INC}/lrucache.hpp
+       EXPECTED_HASH SHA256=86b63f472c09150e80306a9e8a74310a085f4c086e9a9ccf1ffb1e3658ca53d8 TLS_VERIFY ON)
+  add_test(NAME upstream_spsc_queue_check COMMAND styx check Styx.Upstream.SpscQueue.spec
+           --impl ${PROJECT_SOURCE_DIR}/cpp/upstream/spsc_queue_adapter.hpp
+           --type styx::upstream::spsc_queue::Adapter -I ${STYX_UPSTREAM_INC} --runs 5000
+           --work ${CMAKE_BINARY_DIR}/upstream/spsc)
+  add_test(NAME upstream_lru_cache_check COMMAND styx check Styx.Upstream.LruCache.spec
+           --impl ${PROJECT_SOURCE_DIR}/cpp/upstream/lru_cache_adapter.hpp
+           --type styx::upstream::lru_cache::Adapter -I ${STYX_UPSTREAM_INC} --runs 5000
+           --work ${CMAKE_BINARY_DIR}/upstream/lru)
+  set_tests_properties(upstream_spsc_queue_check upstream_lru_cache_check PROPERTIES
+    PASS_REGULAR_EXPRESSION "styx gate 4/4 differential fuzz: ok" RUN_SERIAL ON TIMEOUT 600)
+endif()
 
 include(GNUInstallDirs)
 install(TARGETS styx_m0 RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})

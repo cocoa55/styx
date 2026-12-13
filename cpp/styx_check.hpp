@@ -3,9 +3,12 @@
 #include "styx_ffi_bridge.h"
 
 #include <fcntl.h>
+#include <signal.h>
 #include <spawn.h>
 #include <sys/wait.h>
 #include <unistd.h>
+
+#include <cxxabi.h>
 
 #include <algorithm>
 #include <charconv>
@@ -13,12 +16,14 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <exception>
 #include <fstream>
 #include <iterator>
 #include <optional>
 #include <span>
 #include <string>
 #include <string_view>
+#include <typeinfo>
 #include <utility>
 #include <vector>
 
@@ -36,6 +41,7 @@ using Segments = std::vector<Bytes>;
 inline constexpr int kPass = 0;
 inline constexpr int kMismatch = 1;
 inline constexpr int kOracleError = 2;
+inline constexpr int kCrash = 79;
 inline constexpr int kUsage = 64;
 
 class SplitMix64 {
@@ -113,28 +119,36 @@ template <class H, class R>
   return trace;
 }
 
-template <class H, class Impl>
-[[nodiscard]] Segments run_impl(const Trace<H>& trace) {
+template <class H, class Impl, class Sink>
+[[nodiscard]] Segments run_impl(const Trace<H>& trace, Sink sink) {
   Segments segs;
   Bytes head;
   auto created = Impl::create(trace.config);
   if (!created) {
     head.push_back(1);
     append(head, created.error());
+    sink(head);
     segs.push_back(std::move(head));
     return segs;
   }
   head.push_back(0);
   Impl& machine = *created;
   append(head, std::as_const(machine).observe());
+  sink(head);
   segs.push_back(std::move(head));
   for (const auto& op : trace.ops) {
     Bytes seg;
     append(seg, machine.step(op));
     append(seg, std::as_const(machine).observe());
+    sink(seg);
     segs.push_back(std::move(seg));
   }
   return segs;
+}
+
+template <class H, class Impl>
+[[nodiscard]] Segments run_impl(const Trace<H>& trace) {
+  return run_impl<H, Impl>(trace, [](const Bytes&) {});
 }
 
 class OracleHandle {
@@ -225,6 +239,7 @@ inline void write_file(const std::string& path, const Bytes& bytes) {
 }
 
 inline void dump_current() {
+  if (g_artifact.empty()) return;
   const int fd = ::open(g_artifact.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
   if (fd < 0) return;
   std::size_t off = 0;
@@ -234,6 +249,39 @@ inline void dump_current() {
     off += static_cast<std::size_t>(n);
   }
   ::close(fd);
+}
+
+inline void on_abort(int sig) {
+  static_cast<void>(sig);
+  dump_current();
+  ::_exit(kCrash);
+}
+
+inline void on_terminate() {
+  if (const std::exception_ptr ep = std::current_exception()) {
+    try {
+      std::rethrow_exception(ep);
+    } catch (const std::exception& e) {
+      int status = 0;
+      char* name = abi::__cxa_demangle(typeid(e).name(), nullptr, nullptr, &status);
+      std::fprintf(stderr, "styx: implementation threw %s: %s\n", status == 0 ? name : typeid(e).name(), e.what());
+      std::free(name);
+    } catch (...) {
+      std::fprintf(stderr, "styx: implementation threw a non-std exception\n");
+    }
+  } else {
+    std::fprintf(stderr, "styx: std::terminate called\n");
+  }
+  dump_current();
+  ::_exit(kCrash);
+}
+
+inline void install_crash_handlers() {
+  std::set_terminate(on_terminate);
+  struct sigaction sa {};
+  sa.sa_handler = on_abort;
+  sigemptyset(&sa.sa_mask);
+  sigaction(SIGABRT, &sa, nullptr);
 }
 
 template <class H, class Impl>
@@ -461,6 +509,21 @@ int replay(const std::string& path) {
 }
 
 template <class H, class Impl>
+int write_transcript(const std::string& trace_path, const std::string& out_path) {
+  const auto bytes = read_file(trace_path);
+  if (!bytes) return kUsage;
+  const auto trace = decode_trace<H>(*bytes);
+  if (!trace) return kUsage;
+  Bytes out;
+  write_file(out_path, out);
+  static_cast<void>(run_impl<H, Impl>(*trace, [&](const Bytes& seg) {
+    out.insert(out.end(), seg.begin(), seg.end());
+    write_file(out_path, out);
+  }));
+  return kPass;
+}
+
+template <class H, class Impl>
 int main(int argc, char** argv) {
   std::vector<std::string_view> args(argv + 1, argv + argc);
   std::uint64_t seed = 0;
@@ -468,11 +531,14 @@ int main(int argc, char** argv) {
   std::uint64_t max_ops = 64;
   std::optional<std::string> replay_path;
   std::optional<std::string> shrink_path;
+  std::optional<std::string> transcript_path;
   for (std::size_t i = 0; i < args.size(); ++i) {
     const std::string_view a = args[i];
     const bool has_value = i + 1 < args.size();
     if (a == "--replay-trace" && has_value) {
       replay_path = std::string(args[++i]);
+    } else if (a == "--impl-transcript" && has_value) {
+      transcript_path = std::string(args[++i]);
     } else if (a == "--shrink" && has_value) {
       shrink_path = std::string(args[++i]);
     } else if (a == "--artifact" && has_value) {
@@ -483,13 +549,16 @@ int main(int argc, char** argv) {
       (a == "--seed" ? seed : a == "--runs" ? runs : max_ops) = *v;
     } else {
       std::fprintf(stderr, "usage: [--seed N] [--runs N] [--max-ops N] [--artifact FILE] "
-                           "[--replay-trace FILE] [--shrink FILE]\n");
+                           "[--replay-trace FILE [--impl-transcript OUT]] [--shrink FILE]\n");
       return kUsage;
     }
   }
 #if defined(STYX_SANITIZED)
   __sanitizer_set_death_callback(dump_current);
 #endif
+  install_crash_handlers();
+  if (replay_path) g_artifact.clear();
+  if (replay_path && transcript_path) return write_transcript<H, Impl>(*replay_path, *transcript_path);
   if (replay_path) return replay<H, Impl>(*replay_path);
   if (shrink_path) {
     const auto bytes = read_file(*shrink_path);

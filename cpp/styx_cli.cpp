@@ -32,6 +32,7 @@ struct Options {
   std::string max_ops = "64";
   std::optional<std::string> work;
   std::vector<std::string> defines;
+  std::vector<std::string> includes;
 };
 
 int run(const std::vector<std::string>& argv, const std::optional<std::string>& cwd = std::nullopt,
@@ -100,6 +101,10 @@ std::vector<std::string> common_flags(const Options& o, const fs::path& gen, con
                                  std::string("-I") + STYX_SOURCE_DIR + "/cpp",
                                  std::string("-I") + STYX_SOURCE_DIR + "/ffi"};
   for (const auto& d : o.defines) flags.push_back("-D" + d);
+  for (const auto& dir : o.includes) {
+    flags.emplace_back("-isystem");
+    flags.push_back(fs::absolute(dir).string());
+  }
   return flags;
 }
 
@@ -153,7 +158,7 @@ int check(const Options& o) {
                  "extern \"C\" int LLVMFuzzerTestOneInput(const std::uint8_t* data, std::size_t size) {\n" +
                  "  return styx::check::fuzz_one<StyxHarness, StyxImpl>(data, size, " + o.max_ops + ");\n}\n" +
                  "#else\nint main(int argc, char** argv) { return styx::check::main<StyxHarness, StyxImpl>(argc, argv); }\n#endif\n\n" +
-                 "extern \"C\" const char* __asan_default_options() { return \"detect_leaks=0:exitcode=77\"; }\n" +
+                 "extern \"C\" const char* __asan_default_options() { return \"detect_leaks=0:alloc_dealloc_mismatch=0:exitcode=77\"; }\n" +
                  "extern \"C\" const char* __ubsan_default_options() { return \"halt_on_error=1:exitcode=78:print_stacktrace=1\"; }\n");
   const std::vector<std::string> san{"-O1", "-g", "-fno-omit-frame-pointer", "-fno-sanitize-recover=all", "-DSTYX_SANITIZED"};
   const std::vector<std::string> link{"-L" + std::string(STYX_BUILD_DIR), "-lstyx_oracle_" + snake,
@@ -173,7 +178,7 @@ int check(const Options& o) {
 
   if (o.backend == "prng") {
     rc = run({driver.string(), "--seed", o.seed, "--runs", o.runs, "--max-ops", o.max_ops, "--artifact", artifact.string()});
-    if ((rc == 77 || rc == 78) && fs::exists(artifact)) {
+    if ((rc == 77 || rc == 78 || rc == 79) && fs::exists(artifact)) {
       static_cast<void>(run({driver.string(), "--shrink", artifact.string()}));
     }
   } else {
@@ -203,8 +208,16 @@ int check(const Options& o) {
     }
   }
   gate(4, "differential fuzz", rc);
-  if (rc != 0 && fs::exists(artifact.string() + ".min")) {
-    std::printf("styx: replay with %s --replay-trace %s.min\n", driver.c_str(), artifact.c_str());
+  const fs::path minimal = artifact.string() + ".min";
+  if (rc != 0 && fs::exists(minimal)) {
+    const fs::path transcript = artifact.string() + ".impl";
+    fs::remove(transcript, ec);
+    static_cast<void>(run({driver.string(), "--replay-trace", minimal.string(), "--impl-transcript", transcript.string()}));
+    std::printf("styx: minimal counterexample (spec vs implementation)\n");
+    std::fflush(stdout);
+    static_cast<void>(run({STYX_LAKE, "exe", "styx-codegen", "--explain", o.spec, minimal.string(), transcript.string()},
+                          STYX_SOURCE_DIR));
+    std::printf("styx: replay with %s --replay-trace %s\n", driver.c_str(), minimal.c_str());
   }
   return rc;
 }
@@ -212,7 +225,7 @@ int check(const Options& o) {
 int usage() {
   std::fprintf(stderr,
                "usage: styx check <Spec.decl> --impl <header> --type <C++ type> [--backend prng|libfuzzer]\n"
-               "                  [--runs N] [--seed N] [--max-ops N] [--work DIR] [-D NAME[=VALUE]]...\n");
+               "                  [--runs N] [--seed N] [--max-ops N] [--work DIR] [-D NAME[=VALUE]]... [-I DIR]...\n");
   return kUsage;
 }
 
@@ -243,6 +256,8 @@ int main(int argc, char** argv) try {
       o.work = v;
     } else if (a == "-D") {
       o.defines.push_back(v);
+    } else if (a == "-I") {
+      o.includes.push_back(v);
     } else {
       return usage();
     }

@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <deque>
 #include <expected>
+#include <stdexcept>
 #include <variant>
 
 namespace styx::ring_buffer {
@@ -33,6 +34,9 @@ class RingBuffer {
     }
     if (std::holds_alternative<OpPop>(op)) {
       if (items_.empty()) return std::unexpected(RingBufferError::empty);
+#ifdef STYX_M3_THROW_MUTANT
+      if (items_.size() == 2) throw std::logic_error("mutant");
+#endif
       const std::int64_t front = items_.front();
       items_.pop_front();
       return front;

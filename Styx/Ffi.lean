@@ -3,33 +3,17 @@ module
 public import Styx.Oracle
 public import Styx.RingBuffer
 public import Styx.OrderBook
+public import Styx.Upstream.SpscQueue
+public import Styx.Upstream.LruCache
+meta import Styx.OracleCmd
 
 @[expose] public section
 
 namespace Styx.Ffi
 
-@[export styx_lean_ring_buffer_init]
-def ringBufferInit (cfg : ByteArray) : Oracle.InitResult RingBuffer.State :=
-  Oracle.init RingBuffer.spec cfg
-
-@[export styx_lean_ring_buffer_step]
-def ringBufferStep (s : RingBuffer.State) (op : ByteArray) : Option (RingBuffer.State × ByteArray) :=
-  Oracle.step RingBuffer.spec s op
-
-@[export styx_lean_ring_buffer_observe]
-def ringBufferObserve (s : RingBuffer.State) : ByteArray :=
-  Oracle.observe RingBuffer.spec s
-
-@[export styx_lean_order_book_init]
-def orderBookInit (cfg : ByteArray) : Oracle.InitResult OrderBook.State :=
-  Oracle.init OrderBook.spec cfg
-
-@[export styx_lean_order_book_step]
-def orderBookStep (s : OrderBook.State) (op : ByteArray) : Option (OrderBook.State × ByteArray) :=
-  Oracle.step OrderBook.spec s op
-
-@[export styx_lean_order_book_observe]
-def orderBookObserve (s : OrderBook.State) : ByteArray :=
-  Oracle.observe OrderBook.spec s
+styx_oracle ring_buffer := RingBuffer.spec
+styx_oracle order_book := OrderBook.spec
+styx_oracle spsc_queue := Upstream.SpscQueue.spec
+styx_oracle lru_cache := Upstream.LruCache.spec
 
 end Styx.Ffi
