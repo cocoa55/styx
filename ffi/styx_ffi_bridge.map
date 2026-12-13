@@ -1,0 +1,7 @@
+STYX_0 {
+  global:
+    styx_oracle_runtime_init;
+    styx_lcg_next;
+    styx_lcg_iter;
+  local: *;
+};
