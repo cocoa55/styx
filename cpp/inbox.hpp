@@ -32,6 +32,10 @@ class Inbox {
     }
     if (std::holds_alternative<OpTake>(op)) {
       if (msgs_.empty()) return ReplyEmpty{};
+#ifdef STYX_M5_OOB_MUTANT
+      const std::vector<std::size_t> slots(msgs_.size());
+      if (slots.size() == 3) static_cast<void>(slots[3]);
+#endif
       auto [topic, body] = std::move(msgs_.front());
       msgs_.pop_front();
       return ReplyMessage{std::move(topic), std::move(body)};

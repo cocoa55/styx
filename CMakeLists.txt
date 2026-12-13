@@ -58,6 +58,8 @@ add_library(styx_hardening INTERFACE)
 target_compile_options(styx_hardening INTERFACE
   -Wall -Wextra -Werror
   -fstack-protector-strong
+  -D_GLIBCXX_ASSERTIONS
+  -D_LIBCPP_HARDENING_MODE=_LIBCPP_HARDENING_MODE_EXTENSIVE
   $<$<NOT:$<CONFIG:Debug>>:-D_FORTIFY_SOURCE=3>)
 if(UNIX AND NOT APPLE)
   target_compile_options(styx_hardening INTERFACE -fstack-clash-protection)
@@ -244,6 +246,10 @@ add_test(NAME m5_check_libfuzzer COMMAND styx ${STYX_CHECK_INBOX} --backend libf
          --work ${CMAKE_BINARY_DIR}/m5/fuzz)
 add_test(NAME m5_check_mutant_shrinks COMMAND styx ${STYX_CHECK_INBOX} -D STYX_M5_MUTANT --runs 5000
          --work ${CMAKE_BINARY_DIR}/m5/mutant)
+add_test(NAME m5_check_hardening_mutant_shrinks COMMAND styx ${STYX_CHECK_INBOX} -D STYX_M5_OOB_MUTANT --runs 5000
+         --work ${CMAKE_BINARY_DIR}/m5/oob)
+set_tests_properties(m5_check_hardening_mutant_shrinks PROPERTIES
+  PASS_REGULAR_EXPRESSION "styx shrink: exit 79, [0-9]+ ops -> shrunk to [1-9] op\\(s\\)")
 set_tests_properties(m5_check_prng m5_check_libfuzzer PROPERTIES
   PASS_REGULAR_EXPRESSION "styx gate 4/4 differential fuzz: ok")
 set_tests_properties(m5_check_mutant_shrinks PROPERTIES
@@ -258,7 +264,7 @@ set_tests_properties(m5_out_of_tree_mutant_shrinks PROPERTIES
   PASS_REGULAR_EXPRESSION "styx shrink: exit 1, [0-9]+ ops -> shrunk to [1-2] op\\(s\\).*Op.add")
 set_tests_properties(m3_check_prng m3_check_prng_mutant_shrinks m3_check_ub_mutant_shrinks m3_check_throw_mutant_explains
   m3_check_libfuzzer m3_check_libfuzzer_mutant_shrinks m4_check_prng m4_check_libfuzzer
-  m4_check_mutant_shrinks m5_check_prng m5_check_libfuzzer m5_check_mutant_shrinks m5_out_of_tree_check
+  m4_check_mutant_shrinks m5_check_prng m5_check_libfuzzer m5_check_mutant_shrinks m5_check_hardening_mutant_shrinks m5_out_of_tree_check
   m5_out_of_tree_mutant_shrinks PROPERTIES RUN_SERIAL ON TIMEOUT 600)
 
 if(STYX_UPSTREAM)

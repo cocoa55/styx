@@ -35,13 +35,17 @@ RUN grep -qx "leanprover/lean4:v${LEAN_VERSION}" lean-toolchain \
 RUN cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \
     && cmake --build build \
     && clang-tidy-18 -p build cpp/*.cpp \
-    && ctest --test-dir build --output-on-failure \
+    && ctest --test-dir build --output-on-failure -j"$(nproc)" \
     && cmake -S . -B build-asan -G Ninja -DCMAKE_BUILD_TYPE=Debug -DSTYX_SANITIZE=ON \
     && cmake --build build-asan \
     && ASAN_OPTIONS=detect_leaks=0:exitcode=77 UBSAN_OPTIONS=halt_on_error=1:exitcode=78 \
-         ctest --test-dir build-asan --output-on-failure \
+         ctest --test-dir build-asan --output-on-failure -j"$(nproc)" \
     && cmake --install build --prefix /home/styx/dist --strip \
     && llvm-strip-18 --strip-unneeded /home/styx/dist/lib/libleanshared.so
+
+FROM build AS cli
+WORKDIR /work
+ENTRYPOINT ["/home/styx/src/build/styx"]
 
 FROM ${BASE_IMAGE} AS runtime
 COPY --from=build /home/styx/dist /opt/styx
