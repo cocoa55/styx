@@ -47,7 +47,7 @@ int32_t styx_oracle_step(uint64_t h, const uint8_t* op, size_t len, uint8_t* out
 int32_t styx_oracle_observe(uint64_t h, uint8_t* out, size_t* out_len);
 void    styx_oracle_free(uint64_t h);
 ```
-- Init sequence: `lean_initialize_runtime_module()` → `initialize_<Entry>(1, lean_io_mk_world())` → `lean_io_mark_end_initialization()`.
+- Init sequence: `lean_initialize_runtime_module()` → `initialize_<pkg>_<Entry>(1)` (as of Lean 4.36: no world arg, symbol is package-prefixed) → `lean_io_mark_end_initialization()`.
 - Transactional `step`: serialize response and verify `encoded.size <= *out_len` **before** mutating the free-list handle table.
 - Single-threaded per process (multi-core via `-jobs=N`), with a mutex at the ABI boundary as defense-in-depth.
 
