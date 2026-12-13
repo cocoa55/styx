@@ -13,7 +13,6 @@ endif()
 
 option(STYX_SANITIZE "Build with ASan/UBSan (-fno-sanitize-recover=all)" OFF)
 
-# ---- Lean toolchain (build/test time only) --------------------------------
 find_program(LAKE lake REQUIRED)
 find_program(LEAN lean REQUIRED)
 execute_process(COMMAND ${LEAN} --print-prefix OUTPUT_VARIABLE LEAN_PREFIX
@@ -33,7 +32,6 @@ add_custom_command(
   COMMENT "lake build (proofs + C emission)"
   VERBATIM)
 
-# ---- Hardening ------------------------------------------------------------
 add_library(styx_hardening INTERFACE)
 target_compile_options(styx_hardening INTERFACE
   -Wall -Wextra -Werror
@@ -53,13 +51,11 @@ if(STYX_SANITIZE)
   target_link_options(styx_hardening INTERFACE -fsanitize=address,undefined)
 endif()
 
-# ---- C ABI bridge: Lean-emitted C + styx_ffi_bridge.c -> one shared lib ----
 add_library(styx_ffi_bridge SHARED ffi/styx_ffi_bridge.c ${STYX_IR_C})
 target_include_directories(styx_ffi_bridge PUBLIC ffi PRIVATE ${LEAN_PREFIX}/include)
 target_link_libraries(styx_ffi_bridge PRIVATE styx_hardening ${LEAN_SHARED})
 set_source_files_properties(${STYX_IR_C} PROPERTIES
   GENERATED ON
-  # Lean's emitted C is not ours to lint; keep its warnings out of -Werror.
   COMPILE_OPTIONS "-w")
 if(APPLE)
   set(STYX_RPATH_LIB "@loader_path")
@@ -75,14 +71,12 @@ set_target_properties(styx_ffi_bridge PROPERTIES
   INSTALL_RPATH "${STYX_RPATH_LIB}")
 if(UNIX AND NOT APPLE)
   target_link_options(styx_ffi_bridge PRIVATE
-    # Sanitizer runtimes are only linked into the executable, so shared libs see them as undefined.
     $<$<NOT:$<BOOL:${STYX_SANITIZE}>>:-Wl,--no-undefined> -Wl,--gc-sections
     -Wl,--version-script=${PROJECT_SOURCE_DIR}/ffi/styx_ffi_bridge.map)
   set_property(TARGET styx_ffi_bridge APPEND PROPERTY
     LINK_DEPENDS ${PROJECT_SOURCE_DIR}/ffi/styx_ffi_bridge.map)
 endif()
 
-# ---- C++23 consumer (zero Lean headers) -----------------------------------
 add_executable(styx_m0 cpp/main.cpp)
 target_compile_options(styx_m0 PRIVATE -Wconversion -Wsign-conversion)
 target_link_libraries(styx_m0 PRIVATE styx_hardening styx_ffi_bridge)
@@ -93,7 +87,6 @@ if(UNIX AND NOT APPLE)
   target_link_options(styx_m0 PRIVATE -pie)
 endif()
 
-# Mutant with a wrong increment: the differential check must reject it.
 add_executable(styx_m0_mutant cpp/main.cpp)
 target_compile_definitions(styx_m0_mutant PRIVATE STYX_M0_MUTANT)
 target_link_libraries(styx_m0_mutant PRIVATE styx_hardening styx_ffi_bridge)

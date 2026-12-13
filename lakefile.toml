@@ -3,7 +3,6 @@ version = "0.1.0"
 defaultTargets = ["Styx"]
 
 [leanOptions]
-# A `sorry` (or any other warning) fails the build.
 warningAsError = true
 autoImplicit = false
 
