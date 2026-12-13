@@ -1,4 +1,3 @@
-// M0: differential check of a C++23 LCG against the Lean-proved oracle via the C ABI.
 #include "styx_ffi_bridge.h"
 
 #include <array>
@@ -36,7 +35,7 @@ void expect_eq(const char* what, std::uint64_t seed, std::uint64_t cpp, std::uin
   }
 }
 
-}  // namespace
+}
 
 int main() {
   styx_oracle_runtime_init();
@@ -53,7 +52,6 @@ int main() {
       expect_eq("next", seed, cpp, lean);
     }
     expect_eq("iter", seed, iter(kSteps, seed), styx_lcg_iter(kSteps, seed));
-    // Mirrors the Lean theorem `iter_add`.
     expect_eq("iter_add", seed, styx_lcg_iter(7, styx_lcg_iter(5, seed)), styx_lcg_iter(12, seed));
   }
 
