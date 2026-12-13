@@ -49,10 +49,10 @@ void    styx_oracle_free(uint64_t h);
 ```
 - Init sequence: `lean_initialize_runtime_module()` → `initialize_<Entry>(1, lean_io_mk_world())` → `lean_io_mark_end_initialization()`.
 - Transactional `step`: serialize response and verify `encoded.size <= *out_len` **before** mutating the free-list handle table.
-- Single-threaded per process (multi-core via `-jobs=N`), mutex guard at ABI boundary.
+- Single-threaded per process (multi-core via `-jobs=N`), with a mutex at the ABI boundary as defense-in-depth.
 
 ## 5. Four Gates & 4-Phase Shrinker
-1. **Spec Proof + Audit:** `lake build` + `Lean.collectAxioms` (ban `sorryAx`, `partial`, `unsafe`).
+1. **Spec Proof + Audit:** `lake build` + `Lean.collectAxioms` (ban `sorryAx`) + `ConstantInfo` check (ban `partial`/`unsafe`).
 2. **Contract Compile:** `clang++ -std=c++23 -Wall -Wextra -Werror`.
 3. **Safe-Subset Lint:** `clang-tidy` (no raw owning pointers, C-style casts, narrowing).
 4. **Diff Fuzz + Sanitizers:** PRNG (default) or `libFuzzer` with `-fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer`, `UBSAN_OPTIONS=halt_on_error=1:exitcode=78`, `ASAN_OPTIONS=detect_leaks=0:exitcode=77`.

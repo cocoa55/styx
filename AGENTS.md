@@ -7,7 +7,7 @@
 - **Scope:** Single-threaded deterministic correctness only (no lock-free data races or latency guarantees).
 
 ## Milestones (Pick Next Unchecked)
-- [ ] **M0:** Lean 4 -> C shared lib (`lcg_ffi_bridge.c`) called from C++23 `main.cpp`.
+- [ ] **M0:** Lean 4 -> C shared lib (`styx_ffi_bridge.c`) called from C++23 `main.cpp`.
 - [ ] **M1:** `StateMachineSpec` + `deriving WireCodec` + `Lean.collectAxioms` audit + `RingBuffer.lean` spec.
 - [ ] **M2:** `styx-codegen` emitting `<name>_contract.hpp` + `<name>_harness.hpp` + golden wire-conformance & AST mutation tests.
 - [ ] **M3:** `styx check` CLI (PRNG + `libFuzzer` backends, ASan/UBSan `-fno-sanitize-recover=all`, 4-phase out-of-process shrinker).
