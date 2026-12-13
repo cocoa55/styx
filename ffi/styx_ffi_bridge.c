@@ -31,7 +31,7 @@ void styx_oracle_runtime_init(void) {
   if (pthread_once(&g_init_once, runtime_init_once) != 0) abort();
 }
 
-static void require_init(void) {
+void styx_bridge_require_init(void) {
   if (__builtin_expect(!g_initialized, 0)) {
     fputs("styx: oracle called before styx_oracle_runtime_init()\n", stderr);
     abort();
@@ -39,11 +39,11 @@ static void require_init(void) {
 }
 
 uint64_t styx_lcg_next(uint64_t state) {
-  require_init();
+  styx_bridge_require_init();
   return styx_lean_lcg_next(state);
 }
 
 uint64_t styx_lcg_iter(uint64_t steps, uint64_t state) {
-  require_init();
+  styx_bridge_require_init();
   return styx_lean_lcg_iter(steps, state);
 }

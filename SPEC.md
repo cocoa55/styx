@@ -40,15 +40,16 @@ Imports compiled `.olean` and emits **only** C++23:
 
 ## 4. Transactional 5-Function C ABI (`styx_ffi_bridge.c`)
 ```c
-typedef enum { STYX_OK = 0, STYX_ERR_HANDLE = -1, STYX_ERR_DECODE = -2,
-               STYX_ERR_BUF_TOO_SMALL = -3, STYX_ERR_INTERNAL = -4 } styx_status;
+typedef int32_t styx_status;  /* STYX_INIT_REJECTED = 1, STYX_OK = 0, STYX_ERR_HANDLE = -1,
+                                 STYX_ERR_DECODE = -2, STYX_ERR_BUF_TOO_SMALL = -3, STYX_ERR_INTERNAL = -4 */
 void    styx_oracle_runtime_init(void);
-int32_t styx_oracle_init(const uint8_t* cfg, size_t len, uint64_t* out_handle);
-int32_t styx_oracle_step(uint64_t h, const uint8_t* op, size_t len, uint8_t* out, size_t* out_len);
-int32_t styx_oracle_observe(uint64_t h, uint8_t* out, size_t* out_len);
+styx_status styx_oracle_init(const uint8_t* cfg, size_t len, uint64_t* out_handle);
+styx_status styx_oracle_step(uint64_t h, const uint8_t* op, size_t len, uint8_t* out, size_t* out_len);
+styx_status styx_oracle_observe(uint64_t h, uint8_t* out, size_t* out_len);
 void    styx_oracle_free(uint64_t h);
 ```
 - Init sequence: `lean_initialize_runtime_module()` → `runtime_initialize_<pkg>_<Entry>(1)` (as of Lean 4.36: no world arg, symbol is package-prefixed; spec modules are Lean `module`s that `meta import` the deriving handler, so the runtime initializer never pulls in the Lean compiler) → `lean_io_mark_end_initialization()`.
+- `init` returns `STYX_INIT_REJECTED` with a live handle when the spec's `init` returns `.error`; `observe` on it yields the encoded `InitErr`, and `step` returns `STYX_ERR_HANDLE`. Handles carry a generation, so stale handles fail with `STYX_ERR_HANDLE`.
 - Transactional `step`: serialize response and verify `encoded.size <= *out_len` **before** mutating the free-list handle table.
 - Single-threaded per process (multi-core via `-jobs=N`), with a mutex at the ABI boundary as defense-in-depth.
 

@@ -1,0 +1,9 @@
+STYX_0 {
+  global:
+    styx_oracle_runtime_init;
+    styx_oracle_init;
+    styx_oracle_step;
+    styx_oracle_observe;
+    styx_oracle_free;
+  local: *;
+};
