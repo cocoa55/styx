@@ -95,7 +95,24 @@ def ctorFields (ctor : Name) : MetaM (Array (String × Expr)) := do
       out := out.push (nm, ty)
     return out
 
+partial def zeroWidth (ty : Expr) : MetaM Bool := do
+  let ty ← instantiateMVars ty
+  if isUnit ty then return true
+  let some n := ty.getAppFn.constName? | return false
+  if n == ``String || n == ``ByteArray || n == ``Bool || (intWidth? n).isSome then return false
+  unless ty.getAppArgs.isEmpty && isStructure (← getEnv) n do return false
+  let some (.inductInfo ind) := (← getEnv).find? n | return false
+  let [c] := ind.ctors | return false
+  for (_, fty) in ← ctorFields c do
+    unless ← zeroWidth fty do return false
+  return true
+
 mutual
+
+partial def seqElem (ty : Expr) : M String := do
+  if ← zeroWidth ty then
+    throwError "styx-codegen: sequence element type `{ty}` encodes to zero bytes"
+  cppType ty
 
 partial def cppType (ty : Expr) : M String := do
   let ty ← instantiateMVars ty
@@ -107,10 +124,13 @@ partial def cppType (ty : Expr) : M String := do
       return s!"std::{if signed then "int" else "uint"}{w}_t"
     if n == ``Bool then return "bool"
     if n == ``Unit || n == ``PUnit then return "std::monostate"
+    if n == ``String then return "std::string"
+    if n == ``ByteArray then return "std::vector<std::uint8_t>"
     visitUser n
     return s!"{(← get).ns}::{← lastName n}"
   | some ``PUnit, _ => return "std::monostate"
   | some ``Option, 1 => return s!"std::optional<{← cppType args[0]!}>"
+  | some ``List, 1 | some ``Array, 1 => return s!"std::vector<{← seqElem args[0]!}>"
   | some ``Except, 2 =>
     let e ← cppType args[0]!
     if isUnit args[1]! then return s!"std::expected<void, {e}>"
@@ -207,6 +227,22 @@ def cppQualify (_ns : String) (cty : String) : String := cty
 
 def maxSamples : Nat := 24
 
+def stringSamples : List String := ["", "a", "héllo wörld", "\x00€𝄞\x7f"]
+
+def byteSamples : List (List UInt8) := [[], [0], [0xff, 0x00, 0x7f, 0x80]]
+
+def cppString (s : String) : String :=
+  let bytes := s.toUTF8.toList
+  let esc := String.join (bytes.map fun b =>
+    let c := Char.ofNat b.toNat
+    if c.isAlphanum || c == ' ' then c.toString
+    else "\\" ++ String.ofList (Nat.toDigits 8 (b.toNat + 512) |>.drop 1))
+  if bytes.isEmpty then "std::string{}" else s!"std::string(\"{esc}\", {bytes.length}U)"
+
+def byteArrayExpr (bs : List UInt8) : MetaM Expr := do
+  let lit ← mkListLit (mkConst ``UInt8) (bs.map fun b => mkApp (mkConst ``UInt8.ofNat) (mkNatLit b.toNat))
+  return mkApp (mkConst ``ByteArray.mk) (mkApp2 (mkConst ``List.toArray [0]) (mkConst ``UInt8) lit)
+
 def intSamples (signed : Bool) (w : Nat) : List Int :=
   if signed then [0, 1, -1, -(2 ^ (w - 1)), 2 ^ (w - 1) - 1]
   else ([0, 1, 2 ^ w - 1, (0x0102030405060708 : Nat) % 2 ^ w] : List Nat).eraseDups.map Int.ofNat
@@ -255,6 +291,10 @@ partial def samples (ns : String) (ty : Expr) : M (Array (Expr × String)) := do
       return (intSamples signed w).toArray.map fun v => (intExpr signed w v, intLiteral signed w v)
     if n == ``Bool then return #[(mkConst ``false, "false"), (mkConst ``true, "true")]
     if n == ``Unit then return #[(mkConst ``Unit.unit, "std::monostate{}")]
+    if n == ``String then return stringSamples.toArray.map fun str => (mkStrLit str, cppString str)
+    if n == ``ByteArray then
+      return ← byteSamples.toArray.mapM fun bs => do
+        return (← byteArrayExpr bs, s!"{cty}\{{", ".intercalate (bs.map (s!"std::uint8_t\{{·.toNat}}"))}}")
     let st ← get
     let some t := st.order.find? (·.name == n) | throwError "styx-codegen: unknown type `{n}`"
     match t.shape with
@@ -276,6 +316,16 @@ partial def samples (ns : String) (ty : Expr) : M (Array (Expr × String)) := do
     let inner ← samples ns args[0]!
     let somes := inner.map fun (e, s) => (mkApp2 (mkConst ``Option.some [0]) args[0]! e, s!"{cty}\{{s}}")
     return (#[(mkApp (mkConst ``Option.none [0]) args[0]!, s!"{cty}\{std::nullopt}")] ++ somes).extract 0 maxSamples
+  | some ``List, 1 | some ``Array, 1 =>
+    let inner ← samples ns args[0]!
+    let pick := fun (k : Nat) => (List.range k).map fun i => inner[(i * 7 + k) % inner.size]!
+    let mut out := #[]
+    for k in [0, 1, 3] do
+      let items := pick k
+      let lit ← mkListLit args[0]! (items.map (·.1))
+      let e := if fn.isConstOf ``Array then mkApp2 (mkConst ``List.toArray [0]) args[0]! lit else lit
+      out := out.push (e, s!"{cty}\{{", ".intercalate (items.map (·.2))}}")
+    return out
   | some ``Except, 2 =>
     let es ← samples ns args[0]!
     let oks ← samples ns args[1]!
@@ -372,7 +422,7 @@ unsafe def generate (specName : Name) (outDir : System.FilePath) : MetaM Unit :=
     for (r, c) in roleTys do
       aliases := aliases ++ s!"using {r} = {cppQualify ns c};\n"
     let contract :=
-      "#pragma once\n\n#include <concepts>\n#include <cstdint>\n#include <expected>\n#include <optional>\n#include <variant>\n\n" ++
+      "#pragma once\n\n#include <concepts>\n#include <cstdint>\n#include <expected>\n#include <optional>\n#include <string>\n#include <variant>\n#include <vector>\n\n" ++
       s!"namespace {ns} \{\n\n{types}namespace spec \{\n{aliases}}\n\n" ++
       "template <class T>\nconcept Implementation =\n    std::movable<T> &&\n" ++
       "    requires(const spec::Config& config) {\n      { T::create(config) } -> std::same_as<std::expected<T, spec::InitError>>;\n    } &&\n" ++

@@ -247,6 +247,140 @@ struct Codec<std::variant<Ts...>> {
   }
 };
 
+inline constexpr std::uint32_t kChunkMax = 0xffffffffU;
+
+template <class R>
+[[nodiscard]] std::size_t arbitrary_length(R& rng) {
+  if (rng.next_u64() % 8U == 0U) return static_cast<std::size_t>(rng.next_u64() % 33U);
+  return static_cast<std::size_t>(rng.next_u64() % 5U);
+}
+
+template <class T>
+struct Codec<std::vector<T>> {
+  static void encode(std::vector<std::uint8_t>& out, const std::vector<T>& value) {
+    std::size_t i = 0;
+    while (value.size() - i >= kChunkMax) {
+      Codec<std::uint32_t>::encode(out, kChunkMax);
+      for (const std::size_t end = i + kChunkMax; i < end; ++i) Codec<T>::encode(out, value[i]);
+    }
+    Codec<std::uint32_t>::encode(out, static_cast<std::uint32_t>(value.size() - i));
+    for (; i < value.size(); ++i) Codec<T>::encode(out, value[i]);
+  }
+
+  static std::optional<std::vector<T>> decode(ByteCursor& in) {
+    std::vector<T> items;
+    for (;;) {
+      const auto count = Codec<std::uint32_t>::decode(in);
+      if (!count) return std::nullopt;
+      for (std::uint32_t k = 0; k < *count; ++k) {
+        auto item = Codec<T>::decode(in);
+        if (!item) return std::nullopt;
+        items.push_back(std::move(*item));
+      }
+      if (*count != kChunkMax) return items;
+    }
+  }
+
+  template <class R>
+  static std::vector<T> arbitrary(R& rng) {
+    const std::size_t n = arbitrary_length(rng);
+    std::vector<T> items;
+    items.reserve(n);
+    for (std::size_t i = 0; i < n; ++i) items.push_back(Codec<T>::arbitrary(rng));
+    return items;
+  }
+};
+
+[[nodiscard]] inline bool valid_utf8(const std::vector<std::uint8_t>& bytes) noexcept {
+  std::size_t i = 0;
+  while (i < bytes.size()) {
+    const std::uint8_t lead = bytes[i];
+    std::size_t tail = 0;
+    std::uint8_t lo = 0x80U;
+    std::uint8_t hi = 0xbfU;
+    if (lead < 0x80U) {
+      ++i;
+      continue;
+    }
+    if (lead >= 0xc2U && lead <= 0xdfU) {
+      tail = 1;
+    } else if (lead >= 0xe0U && lead <= 0xefU) {
+      tail = 2;
+      if (lead == 0xe0U) lo = 0xa0U;
+      if (lead == 0xedU) hi = 0x9fU;
+    } else if (lead >= 0xf0U && lead <= 0xf4U) {
+      tail = 3;
+      if (lead == 0xf0U) lo = 0x90U;
+      if (lead == 0xf4U) hi = 0x8fU;
+    } else {
+      return false;
+    }
+    if (bytes.size() - i - 1 < tail) return false;
+    for (std::size_t k = 1; k <= tail; ++k) {
+      const std::uint8_t b = bytes[i + k];
+      if (b < (k == 1 ? lo : std::uint8_t{0x80U}) || b > (k == 1 ? hi : std::uint8_t{0xbfU})) return false;
+    }
+    i += tail + 1;
+  }
+  return true;
+}
+
+inline void append_utf8(std::string& out, std::uint32_t cp) {
+  const auto put = [&out](std::uint32_t b) { out.push_back(static_cast<char>(static_cast<std::uint8_t>(b))); };
+  if (cp < 0x80U) {
+    put(cp);
+  } else if (cp < 0x800U) {
+    put(0xc0U | (cp >> 6U));
+    put(0x80U | (cp & 0x3fU));
+  } else if (cp < 0x10000U) {
+    put(0xe0U | (cp >> 12U));
+    put(0x80U | ((cp >> 6U) & 0x3fU));
+    put(0x80U | (cp & 0x3fU));
+  } else {
+    put(0xf0U | (cp >> 18U));
+    put(0x80U | ((cp >> 12U) & 0x3fU));
+    put(0x80U | ((cp >> 6U) & 0x3fU));
+    put(0x80U | (cp & 0x3fU));
+  }
+}
+
+template <>
+struct Codec<std::string> {
+  static void encode(std::vector<std::uint8_t>& out, const std::string& value) {
+    std::vector<std::uint8_t> bytes;
+    bytes.reserve(value.size());
+    for (const char c : value) bytes.push_back(static_cast<std::uint8_t>(c));
+    Codec<std::vector<std::uint8_t>>::encode(out, bytes);
+  }
+
+  static std::optional<std::string> decode(ByteCursor& in) {
+    const auto bytes = Codec<std::vector<std::uint8_t>>::decode(in);
+    if (!bytes || !valid_utf8(*bytes)) return std::nullopt;
+    std::string text;
+    text.reserve(bytes->size());
+    for (const std::uint8_t b : *bytes) text.push_back(static_cast<char>(b));
+    return text;
+  }
+
+  template <class R>
+  static std::string arbitrary(R& rng) {
+    constexpr std::array<std::uint32_t, 8> picks{0x61U, 0x7aU, 0x20U, 0x00U, 0xe9U, 0x20acU, 0x1d11eU, 0x7fU};
+    const std::size_t n = arbitrary_length(rng);
+    std::string text;
+    for (std::size_t i = 0; i < n; ++i) {
+      const std::uint64_t mode = rng.next_u64() % 4U;
+      std::uint32_t cp = 0x61U + static_cast<std::uint32_t>(rng.next_u64() % 26U);
+      if (mode == 1U) cp = picks[static_cast<std::size_t>(rng.next_u64() % picks.size())];
+      if (mode == 2U) {
+        cp = static_cast<std::uint32_t>(rng.next_u64() % 0x110000U);
+        if (cp >= 0xd800U && cp <= 0xdfffU) cp -= 0x800U;
+      }
+      append_utf8(text, cp);
+    }
+    return text;
+  }
+};
+
 template <class T>
 [[nodiscard]] std::vector<std::uint8_t> encode_bytes(const T& value) {
   std::vector<std::uint8_t> out;

@@ -16,7 +16,7 @@ Every check runs four gates in order and stops at the first failure:
 ## Repository layout
 
 - `SPEC.md` defines the wire format, type table, C ABI, and verification gates.
-- `AGENTS.md` lists the project constraints and milestones (`M0` through `M4`).
+- `AGENTS.md` lists the project constraints and milestones (`M0` through `M5`).
 - `Dockerfile` defines the Ubuntu 24.04 toolchain with `clang-18`, `clang-tidy-18`, and Lean 4.
 - `.github/workflows/ci.yml` runs the toolchain check on pushes and pull requests.
 

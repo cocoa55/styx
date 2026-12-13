@@ -73,6 +73,82 @@ def decodeTag (bs : List UInt8) : Decoded UInt8 :=
 
 @[simp] theorem decodeTag_cons (b : UInt8) (rest : List UInt8) : decodeTag (b :: rest) = .ok (b, rest) := rfl
 
+def chunkMax : Nat := 0xFFFFFFFF
+
+theorem chunkMax_lt : chunkMax < 256 ^ 4 := by decide
+
+def encodeSeq {α : Type} (f : α → List UInt8) (xs : List α) : List UInt8 :=
+  if xs.length < chunkMax then encodeLE 4 xs.length ++ xs.flatMap f
+  else encodeLE 4 chunkMax ++ ((xs.take chunkMax).flatMap f ++ encodeSeq f (xs.drop chunkMax))
+termination_by xs.length
+decreasing_by simp [chunkMax] at *; omega
+
+def decodeN {α : Type} (d : List UInt8 → Decoded α) : Nat → List UInt8 → Decoded (List α)
+  | 0, bs => .ok ([], bs)
+  | n + 1, bs => bindDec (d bs) fun x rest => bindDec (decodeN d n rest) fun xs rest => .ok (x :: xs, rest)
+
+def decodeSeqAux {α : Type} (d : List UInt8 → Decoded α) : Nat → List UInt8 → Decoded (List α)
+  | 0, _ => .error "sequence chunks exceed input"
+  | fuel + 1, bs => bindDec (decodeLE 4 bs) fun n rest => bindDec (decodeN d n rest) fun xs rest =>
+      if n = chunkMax then bindDec (decodeSeqAux d fuel rest) fun ys rest => .ok (xs ++ ys, rest)
+      else .ok (xs, rest)
+
+def decodeSeq {α : Type} (d : List UInt8 → Decoded α) (bs : List UInt8) : Decoded (List α) :=
+  decodeSeqAux d (bs.length + 1) bs
+
+theorem decodeN_flatMap {α : Type} (f : α → List UInt8) (d : List UInt8 → Decoded α)
+    (h : ∀ x rest, d (f x ++ rest) = .ok (x, rest)) (xs : List α) (rest : List UInt8) :
+    decodeN d xs.length (xs.flatMap f ++ rest) = .ok (xs, rest) := by
+  induction xs with
+  | nil => rfl
+  | cons x xs ih => simp [decodeN, List.append_assoc, h, ih]
+
+theorem length_div_le_encodeSeq {α : Type} (f : α → List UInt8) (xs : List α) :
+    xs.length / chunkMax ≤ (encodeSeq f xs).length := by
+  induction h : xs.length using Nat.strongRecOn generalizing xs with
+  | ind n ih =>
+    subst h
+    rw [encodeSeq]
+    split
+    · next hlt => rw [Nat.div_eq_of_lt hlt]; exact Nat.zero_le _
+    · next hge =>
+      have hd := Nat.div_eq_sub_div (b := chunkMax) (a := xs.length) (by decide) (by omega)
+      have := ih _ (by simp [List.length_drop, chunkMax] at *; omega) (xs := xs.drop chunkMax) rfl
+      simp only [List.length_append, List.length_drop] at this ⊢
+      have h4 : (encodeLE 4 chunkMax).length = 4 := rfl
+      omega
+
+theorem decodeSeqAux_encodeSeq {α : Type} (f : α → List UInt8) (d : List UInt8 → Decoded α)
+    (h : ∀ x rest, d (f x ++ rest) = .ok (x, rest)) (fuel : Nat) (xs : List α) (rest : List UInt8)
+    (hf : xs.length / chunkMax < fuel) :
+    decodeSeqAux d fuel (encodeSeq f xs ++ rest) = .ok (xs, rest) := by
+  induction fuel generalizing xs with
+  | zero => exact absurd hf (Nat.not_lt_zero _)
+  | succ fuel ih =>
+    rw [encodeSeq]
+    split
+    · next hlt =>
+      have hne : xs.length ≠ chunkMax := by omega
+      simp [decodeSeqAux, List.append_assoc, decodeLE_encodeLE 4 _ _ (Nat.lt_trans hlt chunkMax_lt),
+        decodeN_flatMap f d h, hne]
+    · next hge =>
+      have hlen : (xs.take chunkMax).length = chunkMax := by simp; omega
+      have hd : (xs.drop chunkMax).length / chunkMax < fuel := by
+        have hd := Nat.div_eq_sub_div (b := chunkMax) (a := xs.length) (by decide) (by omega)
+        simp only [List.length_drop]
+        omega
+      have := decodeN_flatMap f d h (xs.take chunkMax) (encodeSeq f (xs.drop chunkMax) ++ rest)
+      rw [hlen] at this
+      simp [decodeSeqAux, List.append_assoc, decodeLE_encodeLE 4 _ _ chunkMax_lt, this, ih _ hd]
+
+theorem decodeSeq_encodeSeq {α : Type} (f : α → List UInt8) (d : List UInt8 → Decoded α)
+    (h : ∀ x rest, d (f x ++ rest) = .ok (x, rest)) (xs : List α) (rest : List UInt8) :
+    decodeSeq d (encodeSeq f xs ++ rest) = .ok (xs, rest) := by
+  apply decodeSeqAux_encodeSeq f d h
+  have := length_div_le_encodeSeq f xs
+  simp only [List.length_append]
+  omega
+
 end WireCodec
 
 open WireCodec
@@ -148,5 +224,34 @@ instance {ε α : Type} [WireCodec ε] [WireCodec α] : WireCodec (Except ε α)
     else if t = 1 then bindDec (decode rest) fun e rest => .ok (.error e, rest)
     else .error s!"invalid Except tag: {t}"
   roundtrip x rest := by cases x <;> simp
+
+instance {α : Type} [WireCodec α] : WireCodec (List α) where
+  encode := encodeSeq encode
+  decode := decodeSeq decode
+  roundtrip := decodeSeq_encodeSeq encode decode roundtrip
+
+instance {α : Type} [WireCodec α] : WireCodec (Array α) where
+  encode xs := encode xs.toList
+  decode bs := bindDec (decode (α := List α) bs) fun xs rest => .ok (xs.toArray, rest)
+  roundtrip xs rest := by simp
+
+instance : WireCodec ByteArray where
+  encode b := encode b.data
+  decode bs := bindDec (decode (α := Array UInt8) bs) fun xs rest => .ok (⟨xs⟩, rest)
+  roundtrip b rest := by simp
+
+instance : Repr ByteArray where
+  reprPrec b p := Repr.addAppParen ("ByteArray.mk " ++ reprArg b.data) p
+
+instance : WireCodec String where
+  encode s := encode s.toUTF8
+  decode bs := bindDec (decode (α := ByteArray) bs) fun b rest =>
+    match String.fromUTF8? b with
+    | some s => .ok (s, rest)
+    | none => .error "invalid UTF-8"
+  roundtrip s rest := by
+    have : String.fromUTF8? s.toByteArray = some s := by
+      simp [String.fromUTF8?, s.isValidUTF8]
+    simp [this]
 
 end Styx

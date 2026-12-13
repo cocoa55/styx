@@ -23,14 +23,14 @@ All C++ codecs use `std::memcpy` / byte shifts (no pointer casts).
 - `Bool` → `bool` (1 byte `0x00`/`0x01`)
 - `UInt8`..`UInt64` / `Int8`..`Int64` → fixed-width LE (`Nat`/`Int` rejected at boundary)
 - `Float` → `double` (IEEE-754 LE; canonical NaN `0x7ff8000000000000ULL`; `-0.0 == +0.0`)
-- `String` → `std::string` (`u32` len + valid UTF-8)
-- `ByteArray` → `std::vector<std::uint8_t>` (`u32` len + raw bytes)
+- `String` → `std::string` (`ByteArray` encoding of its UTF-8 bytes; decode rejects invalid UTF-8)
+- `ByteArray` → `std::vector<std::uint8_t>` (same encoding as `List UInt8`)
 - `Option T` → `std::optional<T>` (1-byte tag + payload)
 - `Except E T` → `[[nodiscard]] std::expected<T, E>` (1-byte tag + payload)
 - Nullary `inductive` → `enum class : std::uint8_t`
 - `structure` → aggregate `struct` (`operator==` defaulted)
 - Payload `inductive` → `std::variant<...>` (1-byte tag + payload)
-- `Array T` / `List T` → `std::vector<T>` (`u32` count + elements)
+- `Array T` / `List T` → `std::vector<T>` (`u32` count + elements; a count of `0xFFFFFFFF` means a full chunk followed by another count, so the round-trip law holds at every length; codegen rejects element types that encode to zero bytes)
 
 ## 3. Codegen (`styx-codegen`)
 Imports compiled `.olean` and emits **only** C++23:
