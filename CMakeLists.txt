@@ -23,7 +23,12 @@ find_library(LEAN_SHARED leanshared PATHS ${LEAN_LIBDIR} NO_DEFAULT_PATH REQUIRE
 
 file(GLOB_RECURSE STYX_LEAN_SRCS CONFIGURE_DEPENDS ${PROJECT_SOURCE_DIR}/Styx/*.lean)
 set(STYX_IR_DIR ${PROJECT_SOURCE_DIR}/.lake/build/ir)
-set(STYX_IR_C ${STYX_IR_DIR}/Styx.c ${STYX_IR_DIR}/Styx/Lcg.c)
+set(STYX_IR_C
+  ${STYX_IR_DIR}/Styx.c
+  ${STYX_IR_DIR}/Styx/Lcg.c
+  ${STYX_IR_DIR}/Styx/WireCodec.c
+  ${STYX_IR_DIR}/Styx/Spec.c
+  ${STYX_IR_DIR}/Styx/RingBuffer.c)
 add_custom_command(
   OUTPUT ${STYX_IR_C}
   COMMAND ${LAKE} build
