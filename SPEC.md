@@ -62,4 +62,4 @@ void    styx_oracle_free(uint64_t h);
 - The minimal trace is printed op by op, spec vs implementation, by `styx-codegen --explain <spec> <trace> [impl-transcript]` (needs `Repr` on the spec's wire types).
 
 ## 6. Registering a Spec
-A spec module `M` exposes `M.spec`. Add `styx_oracle <snake> := M.spec` (plus its import) to `Styx/Ffi.lean` and `M` to `STYX_SPECS` in `CMakeLists.txt`. Third-party headers go in with `styx check -I DIR` (passed as `-isystem`, so gate 3 lints only the adapter).
+A spec module `M` exposes `M.spec`. Add `styx_oracle <snake> := M.spec` (plus its import) to `Styx/Ffi.lean` and `M` to `STYX_SPECS` in `CMakeLists.txt`. A spec outside this repository needs no registration: `styx check M.spec --spec-root DIR` builds module `M` from `DIR` (a Lean `module` that imports `Styx.Spec`) in a scratch Lake workspace that requires `styx`, then generates its harness and oracle into the work dir. Third-party headers go in with `styx check -I DIR` (passed as `-isystem`, so gate 3 lints only the adapter).

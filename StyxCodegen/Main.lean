@@ -513,10 +513,21 @@ unsafe def explain (specName : Name) (trace impl : List UInt8) : MetaM String :=
 
 end StyxCodegen
 
-unsafe def runMeta {α : Type} (x : MetaM α) : IO (Except String α) := do
+def specImports (spec : String) : IO (Array Import) := do
+  let mod := spec.toName.getPrefix
+  if mod.isAnonymous || mod.getRoot == `Styx then return #[{ module := `Styx }]
+  let olean ← try findOLean mod catch _ => pure ""
+  unless ← olean.pathExists do
+    throw <| IO.userError s!"module `{mod}` of `{spec}` is not built (looked for {olean})"
+  return #[{ module := `Styx }, { module := mod }]
+
+unsafe def runMeta {α : Type} (spec : String) (x : MetaM α) : IO (Except String α) := do
   initSearchPath (← findSysroot)
   enableInitializersExecution
-  let env ← importModules #[{ module := `Styx }] {} (loadExts := true)
+  let imports ← match ← (specImports spec).toBaseIO with
+    | .ok i => pure i
+    | .error e => return .error (toString e)
+  let env ← importModules imports {} (loadExts := true)
   let opts : Options := maxRecDepth.set {} 65536
   let ctx : Core.Context :=
     { fileName := "<styx-codegen>", fileMap := default, maxHeartbeats := 0, maxRecDepth := 65536, options := opts }
@@ -530,13 +541,13 @@ def readBytes (path : String) : IO (List UInt8) := do
 
 unsafe def main (args : List String) : IO UInt32 := do
   let res ← match args with
-    | ["--explain", spec, trace] => runMeta do
+    | ["--explain", spec, trace] => runMeta spec do
         let s ← StyxCodegen.explain spec.toName (← readBytes trace) []
         IO.print s
-    | ["--explain", spec, trace, impl] => runMeta do
+    | ["--explain", spec, trace, impl] => runMeta spec do
         let s ← StyxCodegen.explain spec.toName (← readBytes trace) (← readBytes impl)
         IO.print s
-    | [spec, out] => runMeta (StyxCodegen.generate spec.toName out)
+    | [spec, out] => runMeta spec (StyxCodegen.generate spec.toName out)
     | _ =>
       IO.eprintln "usage: styx-codegen <spec-decl> <out-dir> | --explain <spec-decl> <trace> [impl-transcript]"
       return 2

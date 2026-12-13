@@ -1,0 +1,25 @@
+module
+
+public import Styx.Spec
+meta import Styx.Deriving
+
+@[expose] public section
+
+namespace Tally
+
+open Styx
+
+structure Config where
+  limit : UInt16
+  deriving Repr, BEq, WireCodec
+
+inductive Op where
+  | add (n : UInt16)
+  | reset
+  deriving Repr, BEq, WireCodec
+
+inductive Overflow where
+  | overflow
+  deriving Repr, BEq, WireCodec
+
+end Tally

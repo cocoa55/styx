@@ -3,6 +3,7 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <cctype>
 #include <cstdio>
 #include <cstdlib>
@@ -31,6 +32,7 @@ struct Options {
   std::string seed = "0";
   std::string max_ops = "64";
   std::optional<std::string> work;
+  std::optional<std::string> spec_root;
   std::vector<std::string> defines;
   std::vector<std::string> includes;
 };
@@ -95,6 +97,64 @@ bool gate(int n, const char* what, int rc) {
   return rc == 0;
 }
 
+std::string spec_module(const std::string& spec) {
+  const auto last = spec.rfind('.');
+  return last == std::string::npos ? std::string() : spec.substr(0, last);
+}
+
+std::string toml_string(const std::string& text) {
+  std::string out = "\"";
+  for (const char c : text) {
+    if (c == '"' || c == '\\') out.push_back('\\');
+    out.push_back(c);
+  }
+  return out + "\"";
+}
+
+std::vector<std::string> split_list(std::string_view list) {
+  std::vector<std::string> out;
+  std::size_t start = 0;
+  while (start <= list.size()) {
+    const std::size_t end = std::min(list.find(':', start), list.size());
+    if (end > start) out.emplace_back(list.substr(start, end - start));
+    start = end + 1;
+  }
+  return out;
+}
+
+int build_external(const Options& o, const fs::path& spec_root, const std::string& snake, const fs::path& lake_dir,
+                   const fs::path& gen, const fs::path& oracle) {
+  const std::string mod = spec_module(o.spec);
+  fs::create_directories(lake_dir);
+  fs::copy_file(fs::path(STYX_SOURCE_DIR) / "lean-toolchain", lake_dir / "lean-toolchain",
+                fs::copy_options::overwrite_existing);
+  write_text(lake_dir / "lakefile.toml",
+             "name = \"styxext\"\n\n[[require]]\nname = \"styx\"\npath = " + toml_string(STYX_SOURCE_DIR) +
+                 "\n\n[[lean_lib]]\nname = \"StyxSpecs\"\nsrcDir = " + toml_string(fs::absolute(spec_root).string()) +
+                 "\nroots = [" + toml_string(mod) + "]\n\n[[lean_lib]]\nname = \"StyxExt\"\n");
+  write_text(lake_dir / "StyxExt.lean",
+             "module\n\npublic import Styx.Oracle\npublic import " + mod +
+                 "\nmeta import Styx.OracleCmd\n\n@[expose] public section\n\nnamespace StyxExt\n\nstyx_oracle " + snake +
+                 " := _root_." + o.spec + "\n\nend StyxExt\n");
+  int rc = run({STYX_LAKE, "build", "StyxSpecs", "StyxExt"}, lake_dir.string());
+  if (rc == 0) rc = run({STYX_LAKE, "exe", "styx-codegen", o.spec, gen.string()}, lake_dir.string());
+  if (rc != 0) return rc;
+  std::vector<std::string> cc{STYX_CC, "-shared", "-fPIC", "-O2", "-w", "-pthread", "-ffunction-sections",
+                              "-fdata-sections", std::string("-I") + STYX_LEAN_INCLUDE,
+                              std::string("-I") + STYX_SOURCE_DIR + "/ffi", "-DSTYX_ORACLE=" + snake,
+                              "-DSTYX_EXTRA_INIT=runtime_initialize_styxext_StyxExt",
+                              std::string(STYX_SOURCE_DIR) + "/ffi/styx_ffi_bridge.c",
+                              std::string(STYX_SOURCE_DIR) + "/ffi/styx_oracle.c"};
+  for (const auto& c : split_list(STYX_IR_SOURCES)) cc.push_back(c);
+  for (const auto& entry : fs::recursive_directory_iterator(lake_dir / ".lake" / "build" / "ir")) {
+    if (entry.path().extension() == ".c") cc.push_back(entry.path().string());
+  }
+  cc.insert(cc.end(), {"-o", oracle.string(), "-L" + std::string(STYX_LEAN_LIBDIR), "-lleanshared",
+                       std::string("-Wl,-rpath,") + STYX_LEAN_LIBDIR, "-Wl,--gc-sections",
+                       std::string("-Wl,--version-script=") + STYX_SOURCE_DIR + "/ffi/styx_oracle.map"});
+  return run(cc);
+}
+
 std::vector<std::string> common_flags(const Options& o, const fs::path& gen, const fs::path& impl_dir) {
   std::vector<std::string> flags{"-std=c++23", "-stdlib=libc++", "-Wall", "-Wextra", "-Werror",
                                  "-I" + gen.string(), "-I" + impl_dir.string(),
@@ -122,19 +182,30 @@ int check(const Options& o) {
   const fs::path work = fs::absolute(o.work.value_or("styx-work/" + snake));
   const fs::path gen = work / "gen";
   const fs::path impl = fs::absolute(o.impl);
-  const fs::path oracle = fs::path(STYX_BUILD_DIR) / ("libstyx_oracle_" + snake + ".so");
+  const fs::path oracle_dir = o.spec_root ? work : fs::path(STYX_BUILD_DIR);
+  const fs::path oracle = oracle_dir / ("libstyx_oracle_" + snake + ".so");
+  const fs::path lake_dir = o.spec_root ? work / "lake" : fs::path(STYX_SOURCE_DIR);
   fs::create_directories(work);
   if (!fs::exists(impl)) {
     std::fprintf(stderr, "styx: implementation header %s not found\n", impl.c_str());
     return kUsage;
   }
-  if (!fs::exists(oracle)) {
+  if (o.spec_root) {
+    std::string rel = spec_module(o.spec);
+    std::replace(rel.begin(), rel.end(), '.', '/');
+    const fs::path source = fs::path(*o.spec_root) / (rel + ".lean");
+    if (rel.empty() || !fs::exists(source)) {
+      std::fprintf(stderr, "styx: spec module source %s not found\n", source.c_str());
+      return kUsage;
+    }
+  } else if (!fs::exists(oracle)) {
     std::fprintf(stderr, "styx: no oracle library for %s (expected %s)\n", o.spec.c_str(), oracle.c_str());
     return kUsage;
   }
 
   int rc = run({STYX_LAKE, "build"}, STYX_SOURCE_DIR);
-  if (rc == 0) rc = run({STYX_LAKE, "exe", "styx-codegen", o.spec, gen.string()}, STYX_SOURCE_DIR);
+  if (rc == 0 && o.spec_root) rc = build_external(o, *o.spec_root, snake, lake_dir, gen, oracle);
+  if (rc == 0 && !o.spec_root) rc = run({STYX_LAKE, "exe", "styx-codegen", o.spec, gen.string()}, STYX_SOURCE_DIR);
   if (!gate(1, "spec proof + audit", rc)) return kGateFailed;
 
   const fs::path contract_tu = work / "contract_check.cpp";
@@ -161,8 +232,8 @@ int check(const Options& o) {
                  "extern \"C\" const char* __asan_default_options() { return \"detect_leaks=0:alloc_dealloc_mismatch=0:exitcode=77\"; }\n" +
                  "extern \"C\" const char* __ubsan_default_options() { return \"halt_on_error=1:exitcode=78:print_stacktrace=1\"; }\n");
   const std::vector<std::string> san{"-O1", "-g", "-fno-omit-frame-pointer", "-fno-sanitize-recover=all", "-DSTYX_SANITIZED"};
-  const std::vector<std::string> link{"-L" + std::string(STYX_BUILD_DIR), "-lstyx_oracle_" + snake,
-                                      std::string("-Wl,-rpath,") + STYX_BUILD_DIR + ":" + STYX_LEAN_LIBDIR};
+  const std::vector<std::string> link{"-L" + oracle_dir.string(), "-lstyx_oracle_" + snake,
+                                      "-Wl,-rpath," + oracle_dir.string() + ":" + STYX_LEAN_LIBDIR};
   const fs::path driver = work / "driver";
   std::vector<std::string> build{STYX_CXX, driver_tu.string(), "-o", driver.string(), "-fsanitize=address,undefined"};
   build.insert(build.end(), flags.begin(), flags.end());
@@ -216,7 +287,7 @@ int check(const Options& o) {
     std::printf("styx: minimal counterexample (spec vs implementation)\n");
     std::fflush(stdout);
     static_cast<void>(run({STYX_LAKE, "exe", "styx-codegen", "--explain", o.spec, minimal.string(), transcript.string()},
-                          STYX_SOURCE_DIR));
+                          lake_dir.string()));
     std::printf("styx: replay with %s --replay-trace %s\n", driver.c_str(), minimal.c_str());
   }
   return rc;
@@ -225,7 +296,8 @@ int check(const Options& o) {
 int usage() {
   std::fprintf(stderr,
                "usage: styx check <Spec.decl> --impl <header> --type <C++ type> [--backend prng|libfuzzer]\n"
-               "                  [--runs N] [--seed N] [--max-ops N] [--work DIR] [-D NAME[=VALUE]]... [-I DIR]...\n");
+               "                  [--runs N] [--seed N] [--max-ops N] [--work DIR] [--spec-root DIR]\n"
+               "                  [-D NAME[=VALUE]]... [-I DIR]...\n");
   return kUsage;
 }
 
@@ -254,6 +326,8 @@ int main(int argc, char** argv) try {
       o.max_ops = v;
     } else if (a == "--work") {
       o.work = v;
+    } else if (a == "--spec-root") {
+      o.spec_root = v;
     } else if (a == "-D") {
       o.defines.push_back(v);
     } else if (a == "-I") {

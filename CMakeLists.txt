@@ -168,6 +168,7 @@ execute_process(COMMAND ${CMAKE_CXX_COMPILER} -print-resource-dir OUTPUT_VARIABL
 execute_process(COMMAND ${CMAKE_CXX_COMPILER} -print-file-name=libstdc++.so.6 OUTPUT_VARIABLE STYX_LIBSTDCXX
                 OUTPUT_STRIP_TRAILING_WHITESPACE COMMAND_ERROR_IS_FATAL ANY)
 
+string(REPLACE ";" ":" STYX_IR_SOURCES "${STYX_IR_C}")
 add_executable(styx cpp/styx_cli.cpp)
 target_compile_options(styx PRIVATE -Wconversion -Wsign-conversion)
 target_link_libraries(styx PRIVATE styx_hardening)
@@ -176,6 +177,9 @@ target_compile_definitions(styx PRIVATE
   STYX_BUILD_DIR="${CMAKE_BINARY_DIR}"
   STYX_LAKE="${LAKE}"
   STYX_CXX="${CMAKE_CXX_COMPILER}"
+  STYX_CC="${CMAKE_C_COMPILER}"
+  STYX_LEAN_INCLUDE="${LEAN_PREFIX}/include"
+  STYX_IR_SOURCES="${STYX_IR_SOURCES}"
   STYX_CLANG_TIDY="${STYX_CLANG_TIDY}"
   STYX_LEAN_LIBDIR="${LEAN_LIBDIR}"
   STYX_FUZZER_RT="${STYX_CLANG_RESOURCE_DIR}/lib/linux/libclang_rt.fuzzer-x86_64.a"
@@ -244,9 +248,18 @@ set_tests_properties(m5_check_prng m5_check_libfuzzer PROPERTIES
   PASS_REGULAR_EXPRESSION "styx gate 4/4 differential fuzz: ok")
 set_tests_properties(m5_check_mutant_shrinks PROPERTIES
   PASS_REGULAR_EXPRESSION "styx shrink: exit 1, [0-9]+ ops -> shrunk to [1-3] op\\(s\\)")
+set(STYX_CHECK_OOT check Tally.spec --spec-root ${PROJECT_SOURCE_DIR}/examples/tally
+    --impl ${PROJECT_SOURCE_DIR}/examples/tally/tally.hpp --type example::Tally)
+add_test(NAME m5_out_of_tree_check COMMAND styx ${STYX_CHECK_OOT} --runs 3000 --work ${CMAKE_BINARY_DIR}/m5/oot)
+add_test(NAME m5_out_of_tree_mutant_shrinks COMMAND styx ${STYX_CHECK_OOT} -D TALLY_MUTANT --runs 3000
+         --work ${CMAKE_BINARY_DIR}/m5/oot_mutant)
+set_tests_properties(m5_out_of_tree_check PROPERTIES PASS_REGULAR_EXPRESSION "styx gate 4/4 differential fuzz: ok")
+set_tests_properties(m5_out_of_tree_mutant_shrinks PROPERTIES
+  PASS_REGULAR_EXPRESSION "styx shrink: exit 1, [0-9]+ ops -> shrunk to [1-2] op\\(s\\).*Op.add")
 set_tests_properties(m3_check_prng m3_check_prng_mutant_shrinks m3_check_ub_mutant_shrinks m3_check_throw_mutant_explains
   m3_check_libfuzzer m3_check_libfuzzer_mutant_shrinks m4_check_prng m4_check_libfuzzer
-  m4_check_mutant_shrinks m5_check_prng m5_check_libfuzzer m5_check_mutant_shrinks PROPERTIES RUN_SERIAL ON TIMEOUT 600)
+  m4_check_mutant_shrinks m5_check_prng m5_check_libfuzzer m5_check_mutant_shrinks m5_out_of_tree_check
+  m5_out_of_tree_mutant_shrinks PROPERTIES RUN_SERIAL ON TIMEOUT 600)
 
 if(STYX_UPSTREAM)
   set(STYX_UPSTREAM_INC ${CMAKE_BINARY_DIR}/upstream/include)

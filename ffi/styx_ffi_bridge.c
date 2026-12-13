@@ -7,15 +7,16 @@
 
 extern void lean_initialize_runtime_module(void);
 extern lean_object *runtime_initialize_styx_Styx(uint8_t builtin);
+#ifdef STYX_EXTRA_INIT
+extern lean_object *STYX_EXTRA_INIT(uint8_t builtin);
+#endif
 extern uint64_t styx_lean_lcg_next(uint64_t);
 extern uint64_t styx_lean_lcg_iter(uint64_t, uint64_t);
 
 static pthread_once_t g_init_once = PTHREAD_ONCE_INIT;
 static int g_initialized = 0;
 
-static void runtime_init_once(void) {
-  lean_initialize_runtime_module();
-  lean_object *res = runtime_initialize_styx_Styx(1);
+static void check_init(lean_object *res) {
   if (!lean_io_result_is_ok(res)) {
     lean_io_result_show_error(res);
     lean_dec_ref(res);
@@ -23,6 +24,14 @@ static void runtime_init_once(void) {
     abort();
   }
   lean_dec_ref(res);
+}
+
+static void runtime_init_once(void) {
+  lean_initialize_runtime_module();
+  check_init(runtime_initialize_styx_Styx(1));
+#ifdef STYX_EXTRA_INIT
+  check_init(STYX_EXTRA_INIT(1));
+#endif
   lean_io_mark_end_initialization();
   g_initialized = 1;
 }
