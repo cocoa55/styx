@@ -41,6 +41,26 @@ example (s : Shape) (rest : List UInt8) : decode (encode s ++ rest) = .ok (s, re
 #guard (decodeAll (α := Color) [3]).toBool == false
 #guard (decodeAll (α := Point) [1, 0, 0, 0, 0xff, 0xff, 0xff]).toBool == false
 
+structure Doc where
+  title : String
+  tags : List Color
+  blob : ByteArray
+  pts : Array Point
+  deriving WireCodec
+
+inductive Edit where
+  | rename (to : String)
+  | append (shapes : List Shape)
+  deriving BEq, WireCodec
+
+example (d : Doc) (rest : List UInt8) : decode (encode d ++ rest) = .ok (d, rest) :=
+  Doc.wire_roundtrip d rest
+
+#guard encode ({ title := "é", tags := [.red, .blue], blob := ByteArray.mk #[7], pts := #[⟨1, 2⟩] } : Doc) ==
+  [2, 0, 0, 0, 0xc3, 0xa9, 2, 0, 0, 0, 0, 2, 1, 0, 0, 0, 7, 1, 0, 0, 0, 1, 0, 0, 0, 2, 0, 0, 0]
+#guard (decodeAll (α := Edit) (encode (Edit.append [.none, .dot ⟨5, 6⟩]))).toOption == some (.append [.none, .dot ⟨5, 6⟩])
+#guard (decodeAll (α := Edit) [0, 1, 0, 0, 0, 0xff]).toBool == false
+
 inductive Tree where
   | leaf
   | node (l r : Tree)

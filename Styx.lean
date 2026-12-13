@@ -5,6 +5,7 @@ public import Styx.WireCodec
 public import Styx.Spec
 public import Styx.RingBuffer
 public import Styx.OrderBook
+public import Styx.Inbox
 public import Styx.Upstream.SpscQueue
 public import Styx.Upstream.LruCache
 public import Styx.Oracle

@@ -14,7 +14,7 @@ structure StateMachineSpec (Config State Op Response Observable InitErr : Type)
   init_ok   : ∃ c s, init c = .ok s
 ```
 - `deriving WireCodec` synthesizes Lean codecs at elaboration time (zero circular `lake` builds) + round-trip law `∀ x rest, decode (encode x ++ rest) = .ok (x, rest)`, a field of the class, so every codec carries its proof.
-- `@[cpp_range(min, max)]` clamps fuzzer `Config` bounds.
+- `attribute [cpp_range(min, max)] S.field` bounds a fixed-width integer field of structure `S` (fields cannot carry attributes directly). The C++ generator draws that field from `[min, max]` (endpoints weighted), golden samples stay in range, and the shrinker rejects out-of-range candidates. The Lean spec still decides every value it decodes.
 - Checked integer ops (`Styx.checkedAdd`/`Sub`/`Mul`) for specs that reject overflow; raw `Int64` wraps.
 
 ## 2. Type & Little-Endian Wire Table
@@ -23,14 +23,14 @@ All C++ codecs use `std::memcpy` / byte shifts (no pointer casts).
 - `Bool` → `bool` (1 byte `0x00`/`0x01`)
 - `UInt8`..`UInt64` / `Int8`..`Int64` → fixed-width LE (`Nat`/`Int` rejected at boundary)
 - `Float` → `double` (IEEE-754 LE; canonical NaN `0x7ff8000000000000ULL`; `-0.0 == +0.0`)
-- `String` → `std::string` (`u32` len + valid UTF-8)
-- `ByteArray` → `std::vector<std::uint8_t>` (`u32` len + raw bytes)
+- `String` → `std::string` (`ByteArray` encoding of its UTF-8 bytes; decode rejects invalid UTF-8)
+- `ByteArray` → `std::vector<std::uint8_t>` (same encoding as `List UInt8`)
 - `Option T` → `std::optional<T>` (1-byte tag + payload)
 - `Except E T` → `[[nodiscard]] std::expected<T, E>` (1-byte tag + payload)
 - Nullary `inductive` → `enum class : std::uint8_t`
 - `structure` → aggregate `struct` (`operator==` defaulted)
 - Payload `inductive` → `std::variant<...>` (1-byte tag + payload)
-- `Array T` / `List T` → `std::vector<T>` (`u32` count + elements)
+- `Array T` / `List T` → `std::vector<T>` (`u32` count + elements; a count of `0xFFFFFFFF` means a full chunk followed by another count, so the round-trip law holds at every length; codegen rejects element types that encode to zero bytes)
 
 ## 3. Codegen (`styx-codegen`)
 Imports compiled `.olean` and emits **only** C++23:
@@ -62,4 +62,4 @@ void    styx_oracle_free(uint64_t h);
 - The minimal trace is printed op by op, spec vs implementation, by `styx-codegen --explain <spec> <trace> [impl-transcript]` (needs `Repr` on the spec's wire types).
 
 ## 6. Registering a Spec
-A spec module `M` exposes `M.spec`. Add `styx_oracle <snake> := M.spec` (plus its import) to `Styx/Ffi.lean` and `M` to `STYX_SPECS` in `CMakeLists.txt`. Third-party headers go in with `styx check -I DIR` (passed as `-isystem`, so gate 3 lints only the adapter).
+A spec module `M` exposes `M.spec`. Add `styx_oracle <snake> := M.spec` (plus its import) to `Styx/Ffi.lean` and `M` to `STYX_SPECS` in `CMakeLists.txt`. A spec outside this repository needs no registration: `styx check M.spec --spec-root DIR` builds module `M` from `DIR` (a Lean `module` that imports `Styx.Spec`) in a scratch Lake workspace that requires `styx`, then generates its harness and oracle into the work dir. Third-party headers go in with `styx check -I DIR` (passed as `-isystem`, so gate 3 lints only the adapter).

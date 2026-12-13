@@ -1,5 +1,6 @@
 import Lean
 import Styx.Audit
+import Styx.Range
 
 open Lean Meta
 
@@ -95,7 +96,24 @@ def ctorFields (ctor : Name) : MetaM (Array (String × Expr)) := do
       out := out.push (nm, ty)
     return out
 
+partial def zeroWidth (ty : Expr) : MetaM Bool := do
+  let ty ← instantiateMVars ty
+  if isUnit ty then return true
+  let some n := ty.getAppFn.constName? | return false
+  if n == ``String || n == ``ByteArray || n == ``Bool || (intWidth? n).isSome then return false
+  unless ty.getAppArgs.isEmpty && isStructure (← getEnv) n do return false
+  let some (.inductInfo ind) := (← getEnv).find? n | return false
+  let [c] := ind.ctors | return false
+  for (_, fty) in ← ctorFields c do
+    unless ← zeroWidth fty do return false
+  return true
+
 mutual
+
+partial def seqElem (ty : Expr) : M String := do
+  if ← zeroWidth ty then
+    throwError "styx-codegen: sequence element type `{ty}` encodes to zero bytes"
+  cppType ty
 
 partial def cppType (ty : Expr) : M String := do
   let ty ← instantiateMVars ty
@@ -107,10 +125,13 @@ partial def cppType (ty : Expr) : M String := do
       return s!"std::{if signed then "int" else "uint"}{w}_t"
     if n == ``Bool then return "bool"
     if n == ``Unit || n == ``PUnit then return "std::monostate"
+    if n == ``String then return "std::string"
+    if n == ``ByteArray then return "std::vector<std::uint8_t>"
     visitUser n
     return s!"{(← get).ns}::{← lastName n}"
   | some ``PUnit, _ => return "std::monostate"
   | some ``Option, 1 => return s!"std::optional<{← cppType args[0]!}>"
+  | some ``List, 1 | some ``Array, 1 => return s!"std::vector<{← seqElem args[0]!}>"
   | some ``Except, 2 =>
     let e ← cppType args[0]!
     if isUnit args[1]! then return s!"std::expected<void, {e}>"
@@ -143,6 +164,28 @@ partial def visitUser (n : Name) : M Unit := do
     order := st.order.push { name := n, shape } }
 
 end
+
+def intLiteral (signed : Bool) (w : Nat) (v : Int) : String :=
+  let ty := s!"std::{if signed then "int" else "uint"}{w}_t"
+  if signed && (v == -(2 ^ (w - 1)) || v == 2 ^ (w - 1) - 1) then
+    s!"std::numeric_limits<{ty}>::{if v < 0 then "min" else "max"}()"
+  else if w == 64 then
+    s!"{ty}\{{v}{if signed then "LL" else "ULL"}}"
+  else s!"{ty}\{{v}}"
+
+def intExpr (signed : Bool) (w : Nat) (v : Int) : Expr :=
+  let tyName := Name.mkSimple s!"{if signed then "Int" else "UInt"}{w}"
+  if signed then mkApp (mkConst (tyName ++ `ofInt)) (toExpr v)
+  else mkApp (mkConst (tyName ++ `ofNat)) (mkNatLit v.toNat)
+
+def fieldRanges (n : Name) : MetaM (Array (Option (Int × Int))) := do
+  let env ← getEnv
+  unless isStructure env n do return #[]
+  return (getStructureFields env n).map fun f => Styx.Range.get? env (n ++ f)
+
+def intLiteralOf (ty : Expr) (v : Int) : Option String := do
+  let (signed, w) ← intWidth? (← ty.constName?)
+  return intLiteral signed w v
 
 def ctorStructName (ty ctor : Name) : MetaM String := do
   return (← lastName ty) ++ capitalize (← lastName ctor)
@@ -177,52 +220,68 @@ def emitType (t : UserType) : M String := do
 def emitCodec (ns : String) (t : UserType) : M String := do
   let name ← lastName t.name
   let q := s!"{ns}::{name}"
-  let structCodec (qn : String) (fields : Array (String × Expr)) : M String := do
+  let structCodec (qn : String) (fields : Array (String × Expr)) (ranges : Array (Option (Int × Int))) : M String := do
     let mut enc := ""
     let mut dec := ""
     let mut vals := #[]
     let mut arbs := #[]
-    for (f, ty) in fields do
+    let mut oks := #[]
+    for i in [0:fields.size] do
+      let (f, ty) := fields[i]!
       let cty ← cppType ty
       let cq := cty
       enc := enc ++ s!"    Codec<{cq}>::encode(out, value.{f});\n"
       dec := dec ++ s!"    auto {f}_ = Codec<{cq}>::decode(in);\n    if (!{f}_) return std::nullopt;\n"
       vals := vals.push s!"*{f}_"
-      arbs := arbs.push s!"Codec<{cq}>::arbitrary(rng)"
+      oks := oks.push s!"Ranges<{cq}>::ok(value.{f})"
+      match ranges[i]?.join, ranges[i]?.join.bind fun (lo, hi) => do return (← intLiteralOf ty lo, ← intLiteralOf ty hi) with
+      | some _, some (lo, hi) =>
+        arbs := arbs.push s!"arbitrary_in<{cq}>(rng, {lo}, {hi})"
+        let (tmin, tmax) := (ty.constName?.bind Styx.Range.intBounds?).getD (0, 0)
+        let (rlo, rhi) := ranges[i]!.getD (0, 0)
+        if rlo != tmin then oks := oks.push s!"value.{f} >= {lo}"
+        if rhi != tmax then oks := oks.push s!"value.{f} <= {hi}"
+      | _, _ => arbs := arbs.push s!"Codec<{cq}>::arbitrary(rng)"
     let encBody := if fields.isEmpty then "    static_cast<void>(out);\n    static_cast<void>(value);\n" else enc
     let decBody := if fields.isEmpty then "    static_cast<void>(in);\n" else dec
     let arbBody := if fields.isEmpty then "    static_cast<void>(rng);\n" else ""
-    return s!"template <>\nstruct Codec<{qn}> \{\n  static void encode(std::vector<std::uint8_t>& out, const {qn}& value) \{\n{encBody}  }\n  static std::optional<{qn}> decode(ByteCursor& in) \{\n{decBody}    return {qn}\{{", ".intercalate vals.toList}};\n  }\n  template <class R>\n  static {qn} arbitrary(R& rng) \{\n{arbBody}    return {qn}\{{", ".intercalate arbs.toList}};\n  }\n};\n\n"
+    let okBody := if oks.isEmpty then "    static_cast<void>(value);\n    return true;\n"
+      else s!"    return {" && ".intercalate oks.toList};\n"
+    let rangesSpec := s!"template <>\nstruct Ranges<{qn}> \{\n  static bool ok(const {qn}& value) \{\n{okBody}  }\n};\n\n"
+    return rangesSpec ++ s!"template <>\nstruct Codec<{qn}> \{\n  static void encode(std::vector<std::uint8_t>& out, const {qn}& value) \{\n{encBody}  }\n  static std::optional<{qn}> decode(ByteCursor& in) \{\n{decBody}    return {qn}\{{", ".intercalate vals.toList}};\n  }\n  template <class R>\n  static {qn} arbitrary(R& rng) \{\n{arbBody}    return {qn}\{{", ".intercalate arbs.toList}};\n  }\n};\n\n"
   match t.shape with
   | .enum ctors =>
     return s!"template <>\nstruct Codec<{q}> \{\n  static void encode(std::vector<std::uint8_t>& out, {q} value) \{\n    out.push_back(static_cast<std::uint8_t>(value));\n  }\n  static std::optional<{q}> decode(ByteCursor& in) \{\n    const auto tag = in.read_u8();\n    if (!tag || *tag >= {ctors.size}U) return std::nullopt;\n    return static_cast<{q}>(*tag);\n  }\n  template <class R>\n  static {q} arbitrary(R& rng) \{\n    return static_cast<{q}>(rng.next_u64() % {ctors.size}U);\n  }\n};\n\n"
-  | .struct _ fields => structCodec q fields
+  | .struct _ fields => structCodec q fields (← fieldRanges t.name)
   | .variant ctors =>
     let mut out := ""
     for (c, fs) in ctors do
-      out := out ++ (← structCodec s!"{ns}::{← ctorStructName t.name c}" fs)
+      out := out ++ (← structCodec s!"{ns}::{← ctorStructName t.name c}" fs #[])
     return out
 
 def cppQualify (_ns : String) (cty : String) : String := cty
 
 def maxSamples : Nat := 24
 
+def stringSamples : List String := ["", "a", "héllo wörld", "\x00€𝄞\x7f"]
+
+def byteSamples : List (List UInt8) := [[], [0], [0xff, 0x00, 0x7f, 0x80]]
+
+def cppString (s : String) : String :=
+  let bytes := s.toUTF8.toList
+  let esc := String.join (bytes.map fun b =>
+    let c := Char.ofNat b.toNat
+    if c.isAlphanum || c == ' ' then c.toString
+    else "\\" ++ String.ofList (Nat.toDigits 8 (b.toNat + 512) |>.drop 1))
+  if bytes.isEmpty then "std::string{}" else s!"std::string(\"{esc}\", {bytes.length}U)"
+
+def byteArrayExpr (bs : List UInt8) : MetaM Expr := do
+  let lit ← mkListLit (mkConst ``UInt8) (bs.map fun b => mkApp (mkConst ``UInt8.ofNat) (mkNatLit b.toNat))
+  return mkApp (mkConst ``ByteArray.mk) (mkApp2 (mkConst ``List.toArray [0]) (mkConst ``UInt8) lit)
+
 def intSamples (signed : Bool) (w : Nat) : List Int :=
   if signed then [0, 1, -1, -(2 ^ (w - 1)), 2 ^ (w - 1) - 1]
   else ([0, 1, 2 ^ w - 1, (0x0102030405060708 : Nat) % 2 ^ w] : List Nat).eraseDups.map Int.ofNat
-
-def intLiteral (signed : Bool) (w : Nat) (v : Int) : String :=
-  let ty := s!"std::{if signed then "int" else "uint"}{w}_t"
-  if signed && (v == -(2 ^ (w - 1)) || v == 2 ^ (w - 1) - 1) then
-    s!"std::numeric_limits<{ty}>::{if v < 0 then "min" else "max"}()"
-  else if w == 64 then
-    s!"{ty}\{{v}{if signed then "LL" else "ULL"}}"
-  else s!"{ty}\{{v}}"
-
-def intExpr (signed : Bool) (w : Nat) (v : Int) : Expr :=
-  let tyName := Name.mkSimple s!"{if signed then "Int" else "UInt"}{w}"
-  if signed then mkApp (mkConst (tyName ++ `ofInt)) (toExpr v)
-  else mkApp (mkConst (tyName ++ `ofNat)) (mkNatLit v.toNat)
 
 def lcgNext (s : Nat) : Nat := (s * 6364136223846793005 + 1442695040888963407) % 2 ^ 64
 
@@ -255,12 +314,25 @@ partial def samples (ns : String) (ty : Expr) : M (Array (Expr × String)) := do
       return (intSamples signed w).toArray.map fun v => (intExpr signed w v, intLiteral signed w v)
     if n == ``Bool then return #[(mkConst ``false, "false"), (mkConst ``true, "true")]
     if n == ``Unit then return #[(mkConst ``Unit.unit, "std::monostate{}")]
+    if n == ``String then return stringSamples.toArray.map fun str => (mkStrLit str, cppString str)
+    if n == ``ByteArray then
+      return ← byteSamples.toArray.mapM fun bs => do
+        return (← byteArrayExpr bs, s!"{cty}\{{", ".intercalate (bs.map (s!"std::uint8_t\{{·.toNat}}"))}}")
     let st ← get
     let some t := st.order.find? (·.name == n) | throwError "styx-codegen: unknown type `{n}`"
     match t.shape with
     | .enum ctors => ctors.mapM fun c => do return (mkConst c, s!"{cty}::{← lastName c}")
     | .struct c fields =>
-      let fss ← fields.mapM fun (_, fty) => samples ns fty
+      let ranges ← fieldRanges n
+      let mut fss := #[]
+      for i in [0:fields.size] do
+        let fty := fields[i]!.2
+        let all ← samples ns fty
+        fss := fss.push <| match ranges[i]?.join, fty.constName?.bind intWidth? with
+          | some (lo, hi), some (signed, w) =>
+            ([lo, hi, min hi (lo + 1), (lo + hi) / 2].eraseDups.toArray.map fun v =>
+              (intExpr signed w v, intLiteral signed w v))
+          | _, _ => all
       return (zipSamples fss).map fun vs =>
         (mkAppN (mkConst c) (vs.map (·.1)), s!"{cty}\{{", ".intercalate (vs.map (·.2)).toList}}")
     | .variant ctors =>
@@ -276,6 +348,16 @@ partial def samples (ns : String) (ty : Expr) : M (Array (Expr × String)) := do
     let inner ← samples ns args[0]!
     let somes := inner.map fun (e, s) => (mkApp2 (mkConst ``Option.some [0]) args[0]! e, s!"{cty}\{{s}}")
     return (#[(mkApp (mkConst ``Option.none [0]) args[0]!, s!"{cty}\{std::nullopt}")] ++ somes).extract 0 maxSamples
+  | some ``List, 1 | some ``Array, 1 =>
+    let inner ← samples ns args[0]!
+    let pick := fun (k : Nat) => (List.range k).map fun i => inner[(i * 7 + k) % inner.size]!
+    let mut out := #[]
+    for k in [0, 1, 3] do
+      let items := pick k
+      let lit ← mkListLit args[0]! (items.map (·.1))
+      let e := if fn.isConstOf ``Array then mkApp2 (mkConst ``List.toArray [0]) args[0]! lit else lit
+      out := out.push (e, s!"{cty}\{{", ".intercalate (items.map (·.2))}}")
+    return out
   | some ``Except, 2 =>
     let es ← samples ns args[0]!
     let oks ← samples ns args[1]!
@@ -372,7 +454,7 @@ unsafe def generate (specName : Name) (outDir : System.FilePath) : MetaM Unit :=
     for (r, c) in roleTys do
       aliases := aliases ++ s!"using {r} = {cppQualify ns c};\n"
     let contract :=
-      "#pragma once\n\n#include <concepts>\n#include <cstdint>\n#include <expected>\n#include <optional>\n#include <variant>\n\n" ++
+      "#pragma once\n\n#include <concepts>\n#include <cstdint>\n#include <expected>\n#include <optional>\n#include <string>\n#include <variant>\n#include <vector>\n\n" ++
       s!"namespace {ns} \{\n\n{types}namespace spec \{\n{aliases}}\n\n" ++
       "template <class T>\nconcept Implementation =\n    std::movable<T> &&\n" ++
       "    requires(const spec::Config& config) {\n      { T::create(config) } -> std::same_as<std::expected<T, spec::InitError>>;\n    } &&\n" ++
@@ -463,10 +545,21 @@ unsafe def explain (specName : Name) (trace impl : List UInt8) : MetaM String :=
 
 end StyxCodegen
 
-unsafe def runMeta {α : Type} (x : MetaM α) : IO (Except String α) := do
+def specImports (spec : String) : IO (Array Import) := do
+  let mod := spec.toName.getPrefix
+  if mod.isAnonymous || mod.getRoot == `Styx then return #[{ module := `Styx }]
+  let olean ← try findOLean mod catch _ => pure ""
+  unless ← olean.pathExists do
+    throw <| IO.userError s!"module `{mod}` of `{spec}` is not built (looked for {olean})"
+  return #[{ module := `Styx }, { module := mod }]
+
+unsafe def runMeta {α : Type} (spec : String) (x : MetaM α) : IO (Except String α) := do
   initSearchPath (← findSysroot)
   enableInitializersExecution
-  let env ← importModules #[{ module := `Styx }] {} (loadExts := true)
+  let imports ← match ← (specImports spec).toBaseIO with
+    | .ok i => pure i
+    | .error e => return .error (toString e)
+  let env ← importModules imports {} (loadExts := true)
   let opts : Options := maxRecDepth.set {} 65536
   let ctx : Core.Context :=
     { fileName := "<styx-codegen>", fileMap := default, maxHeartbeats := 0, maxRecDepth := 65536, options := opts }
@@ -480,13 +573,13 @@ def readBytes (path : String) : IO (List UInt8) := do
 
 unsafe def main (args : List String) : IO UInt32 := do
   let res ← match args with
-    | ["--explain", spec, trace] => runMeta do
+    | ["--explain", spec, trace] => runMeta spec do
         let s ← StyxCodegen.explain spec.toName (← readBytes trace) []
         IO.print s
-    | ["--explain", spec, trace, impl] => runMeta do
+    | ["--explain", spec, trace, impl] => runMeta spec do
         let s ← StyxCodegen.explain spec.toName (← readBytes trace) (← readBytes impl)
         IO.print s
-    | [spec, out] => runMeta (StyxCodegen.generate spec.toName out)
+    | [spec, out] => runMeta spec (StyxCodegen.generate spec.toName out)
     | _ =>
       IO.eprintln "usage: styx-codegen <spec-decl> <out-dir> | --explain <spec-decl> <trace> [impl-transcript]"
       return 2

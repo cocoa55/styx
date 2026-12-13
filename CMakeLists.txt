@@ -25,7 +25,7 @@ file(GLOB_RECURSE STYX_LEAN_SRCS CONFIGURE_DEPENDS
   ${PROJECT_SOURCE_DIR}/Styx/*.lean ${PROJECT_SOURCE_DIR}/StyxTest/*.lean
   ${PROJECT_SOURCE_DIR}/StyxCodegen/*.lean ${PROJECT_SOURCE_DIR}/StyxCodegen/*.hpp)
 set(STYX_IR_DIR ${PROJECT_SOURCE_DIR}/.lake/build/ir)
-set(STYX_SPECS Styx.RingBuffer Styx.OrderBook Styx.Upstream.SpscQueue Styx.Upstream.LruCache)
+set(STYX_SPECS Styx.RingBuffer Styx.OrderBook Styx.Inbox Styx.Upstream.SpscQueue Styx.Upstream.LruCache)
 set(STYX_GEN_DIR ${CMAKE_BINARY_DIR}/gen)
 set(STYX_IR_C)
 foreach(mod IN ITEMS Styx Styx.Oracle Styx.Explain Styx.Ffi Styx.Lcg Styx.WireCodec Styx.Spec ${STYX_SPECS})
@@ -147,6 +147,15 @@ foreach(variant IN ITEMS order_book_test order_book_mutant)
 endforeach()
 target_compile_definitions(styx_order_book_mutant PRIVATE STYX_M4_CAPACITY_MUTANT)
 
+foreach(variant IN ITEMS inbox_test inbox_mutant)
+  add_executable(styx_${variant} cpp/inbox_test.cpp ${STYX_GEN_HPP})
+  target_include_directories(styx_${variant} PRIVATE cpp ${STYX_GEN_DIR})
+  target_compile_options(styx_${variant} PRIVATE -stdlib=libc++ -Wconversion -Wsign-conversion)
+  target_link_options(styx_${variant} PRIVATE -stdlib=libc++)
+  target_link_libraries(styx_${variant} PRIVATE styx_hardening)
+endforeach()
+target_compile_definitions(styx_inbox_mutant PRIVATE STYX_M5_MUTANT)
+
 add_test(NAME m2_ring_buffer_conformance COMMAND styx_ring_buffer_test)
 add_test(NAME m2_mutant_is_caught COMMAND styx_ring_buffer_mutant)
 set_tests_properties(m2_mutant_is_caught PROPERTIES
@@ -159,6 +168,7 @@ execute_process(COMMAND ${CMAKE_CXX_COMPILER} -print-resource-dir OUTPUT_VARIABL
 execute_process(COMMAND ${CMAKE_CXX_COMPILER} -print-file-name=libstdc++.so.6 OUTPUT_VARIABLE STYX_LIBSTDCXX
                 OUTPUT_STRIP_TRAILING_WHITESPACE COMMAND_ERROR_IS_FATAL ANY)
 
+string(REPLACE ";" ":" STYX_IR_SOURCES "${STYX_IR_C}")
 add_executable(styx cpp/styx_cli.cpp)
 target_compile_options(styx PRIVATE -Wconversion -Wsign-conversion)
 target_link_libraries(styx PRIVATE styx_hardening)
@@ -167,6 +177,9 @@ target_compile_definitions(styx PRIVATE
   STYX_BUILD_DIR="${CMAKE_BINARY_DIR}"
   STYX_LAKE="${LAKE}"
   STYX_CXX="${CMAKE_CXX_COMPILER}"
+  STYX_CC="${CMAKE_C_COMPILER}"
+  STYX_LEAN_INCLUDE="${LEAN_PREFIX}/include"
+  STYX_IR_SOURCES="${STYX_IR_SOURCES}"
   STYX_CLANG_TIDY="${STYX_CLANG_TIDY}"
   STYX_LEAN_LIBDIR="${LEAN_LIBDIR}"
   STYX_FUZZER_RT="${STYX_CLANG_RESOURCE_DIR}/lib/linux/libclang_rt.fuzzer-x86_64.a"
@@ -220,9 +233,33 @@ set_tests_properties(m4_check_prng m4_check_libfuzzer PROPERTIES
   PASS_REGULAR_EXPRESSION "styx gate 4/4 differential fuzz: ok")
 set_tests_properties(m4_check_mutant_shrinks PROPERTIES
   PASS_REGULAR_EXPRESSION "styx shrink: exit 1, [0-9]+ ops -> shrunk to [1-4] op\\(s\\)")
+set(STYX_CHECK_INBOX check Styx.Inbox.spec --impl ${PROJECT_SOURCE_DIR}/cpp/inbox.hpp --type styx::inbox::Inbox)
+add_test(NAME m5_inbox_conformance COMMAND styx_inbox_test)
+add_test(NAME m5_inbox_mutant_is_caught COMMAND styx_inbox_mutant)
+set_tests_properties(m5_inbox_mutant_is_caught PROPERTIES
+  PASS_REGULAR_EXPRESSION "styx m5: [1-9][0-9]* mismatch"
+  FAIL_REGULAR_EXPRESSION "AddressSanitizer|UndefinedBehaviorSanitizer")
+add_test(NAME m5_check_prng COMMAND styx ${STYX_CHECK_INBOX} --runs 5000 --work ${CMAKE_BINARY_DIR}/m5/prng)
+add_test(NAME m5_check_libfuzzer COMMAND styx ${STYX_CHECK_INBOX} --backend libfuzzer --runs 30000
+         --work ${CMAKE_BINARY_DIR}/m5/fuzz)
+add_test(NAME m5_check_mutant_shrinks COMMAND styx ${STYX_CHECK_INBOX} -D STYX_M5_MUTANT --runs 5000
+         --work ${CMAKE_BINARY_DIR}/m5/mutant)
+set_tests_properties(m5_check_prng m5_check_libfuzzer PROPERTIES
+  PASS_REGULAR_EXPRESSION "styx gate 4/4 differential fuzz: ok")
+set_tests_properties(m5_check_mutant_shrinks PROPERTIES
+  PASS_REGULAR_EXPRESSION "styx shrink: exit 1, [0-9]+ ops -> shrunk to [1-3] op\\(s\\)")
+set(STYX_CHECK_OOT check Tally.spec --spec-root ${PROJECT_SOURCE_DIR}/examples/tally
+    --impl ${PROJECT_SOURCE_DIR}/examples/tally/tally.hpp --type example::Tally)
+add_test(NAME m5_out_of_tree_check COMMAND styx ${STYX_CHECK_OOT} --runs 3000 --work ${CMAKE_BINARY_DIR}/m5/oot)
+add_test(NAME m5_out_of_tree_mutant_shrinks COMMAND styx ${STYX_CHECK_OOT} -D TALLY_MUTANT --runs 3000
+         --work ${CMAKE_BINARY_DIR}/m5/oot_mutant)
+set_tests_properties(m5_out_of_tree_check PROPERTIES PASS_REGULAR_EXPRESSION "styx gate 4/4 differential fuzz: ok")
+set_tests_properties(m5_out_of_tree_mutant_shrinks PROPERTIES
+  PASS_REGULAR_EXPRESSION "styx shrink: exit 1, [0-9]+ ops -> shrunk to [1-2] op\\(s\\).*Op.add")
 set_tests_properties(m3_check_prng m3_check_prng_mutant_shrinks m3_check_ub_mutant_shrinks m3_check_throw_mutant_explains
   m3_check_libfuzzer m3_check_libfuzzer_mutant_shrinks m4_check_prng m4_check_libfuzzer
-  m4_check_mutant_shrinks PROPERTIES RUN_SERIAL ON TIMEOUT 600)
+  m4_check_mutant_shrinks m5_check_prng m5_check_libfuzzer m5_check_mutant_shrinks m5_out_of_tree_check
+  m5_out_of_tree_mutant_shrinks PROPERTIES RUN_SERIAL ON TIMEOUT 600)
 
 if(STYX_UPSTREAM)
   set(STYX_UPSTREAM_INC ${CMAKE_BINARY_DIR}/upstream/include)
