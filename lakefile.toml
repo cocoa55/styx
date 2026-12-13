@@ -1,11 +1,14 @@
 name = "styx"
 version = "0.1.0"
-defaultTargets = ["Styx"]
+defaultTargets = ["Styx", "StyxTest"]
 
 [leanOptions]
-# A `sorry` (or any other warning) fails the build.
 warningAsError = true
 autoImplicit = false
 
 [[lean_lib]]
 name = "Styx"
+
+[[lean_lib]]
+name = "StyxTest"
+globs = ["StyxTest.+"]

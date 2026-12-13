@@ -1,6 +1,5 @@
 namespace Styx
 
-/-- Little-endian binary wire codec for crossing the Styx C ABI boundary. -/
 class WireCodec (α : Type) where
   encode : α → ByteArray
   decode : ByteArray → Nat → Except String (α × Nat)

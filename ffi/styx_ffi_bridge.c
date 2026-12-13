@@ -5,10 +5,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 
-/* Exported by libleanrt but not declared in lean.h (Lean-generated main() declares it too). */
 extern void lean_initialize_runtime_module(void);
-
-/* Emitted by Lake from Styx.lean / Styx/Lcg.lean. */
 extern lean_object *initialize_styx_Styx(uint8_t builtin);
 extern uint64_t styx_lean_lcg_next(uint64_t);
 extern uint64_t styx_lean_lcg_iter(uint64_t, uint64_t);
