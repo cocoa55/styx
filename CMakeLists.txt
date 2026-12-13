@@ -24,7 +24,7 @@ file(GLOB_RECURSE STYX_LEAN_SRCS CONFIGURE_DEPENDS
   ${PROJECT_SOURCE_DIR}/Styx/*.lean ${PROJECT_SOURCE_DIR}/StyxTest/*.lean
   ${PROJECT_SOURCE_DIR}/StyxCodegen/*.lean ${PROJECT_SOURCE_DIR}/StyxCodegen/*.hpp)
 set(STYX_IR_DIR ${PROJECT_SOURCE_DIR}/.lake/build/ir)
-set(STYX_ORACLES ring_buffer)
+set(STYX_ORACLES ring_buffer order_book)
 set(STYX_IR_C
   ${STYX_IR_DIR}/Styx.c
   ${STYX_IR_DIR}/Styx/Oracle.c
@@ -32,15 +32,19 @@ set(STYX_IR_C
   ${STYX_IR_DIR}/Styx/Lcg.c
   ${STYX_IR_DIR}/Styx/WireCodec.c
   ${STYX_IR_DIR}/Styx/Spec.c
-  ${STYX_IR_DIR}/Styx/RingBuffer.c)
+  ${STYX_IR_DIR}/Styx/RingBuffer.c
+  ${STYX_IR_DIR}/Styx/OrderBook.c)
 set(STYX_GEN_DIR ${CMAKE_BINARY_DIR}/gen)
 set(STYX_GEN_HPP
   ${STYX_GEN_DIR}/ring_buffer_contract.hpp
-  ${STYX_GEN_DIR}/ring_buffer_harness.hpp)
+  ${STYX_GEN_DIR}/ring_buffer_harness.hpp
+  ${STYX_GEN_DIR}/order_book_contract.hpp
+  ${STYX_GEN_DIR}/order_book_harness.hpp)
 add_custom_command(
   OUTPUT ${STYX_IR_C} ${STYX_GEN_HPP}
   COMMAND ${LAKE} build
   COMMAND ${LAKE} exe styx-codegen Styx.RingBuffer.spec ${STYX_GEN_DIR}
+  COMMAND ${LAKE} exe styx-codegen Styx.OrderBook.spec ${STYX_GEN_DIR}
   WORKING_DIRECTORY ${PROJECT_SOURCE_DIR}
   DEPENDS ${PROJECT_SOURCE_DIR}/Styx.lean ${STYX_LEAN_SRCS}
           ${PROJECT_SOURCE_DIR}/lakefile.toml ${PROJECT_SOURCE_DIR}/lean-toolchain
@@ -131,6 +135,15 @@ foreach(variant IN ITEMS ring_buffer_test ring_buffer_mutant)
 endforeach()
 target_compile_definitions(styx_ring_buffer_mutant PRIVATE STYX_M2_MUTANT)
 
+foreach(variant IN ITEMS order_book_test order_book_mutant)
+  add_executable(styx_${variant} cpp/order_book_test.cpp ${STYX_GEN_HPP})
+  target_include_directories(styx_${variant} PRIVATE cpp ${STYX_GEN_DIR})
+  target_compile_options(styx_${variant} PRIVATE -stdlib=libc++ -Wconversion -Wsign-conversion)
+  target_link_options(styx_${variant} PRIVATE -stdlib=libc++)
+  target_link_libraries(styx_${variant} PRIVATE styx_hardening)
+endforeach()
+target_compile_definitions(styx_order_book_mutant PRIVATE STYX_M4_CAPACITY_MUTANT)
+
 add_test(NAME m2_ring_buffer_conformance COMMAND styx_ring_buffer_test)
 add_test(NAME m2_mutant_is_caught COMMAND styx_ring_buffer_mutant)
 set_tests_properties(m2_mutant_is_caught PROPERTIES
@@ -155,7 +168,7 @@ target_compile_definitions(styx PRIVATE
   STYX_LEAN_LIBDIR="${LEAN_LIBDIR}"
   STYX_FUZZER_RT="${STYX_CLANG_RESOURCE_DIR}/lib/linux/libclang_rt.fuzzer-x86_64.a"
   STYX_LIBSTDCXX="${STYX_LIBSTDCXX}")
-add_dependencies(styx styx_oracle_ring_buffer)
+add_dependencies(styx styx_oracle_ring_buffer styx_oracle_order_book)
 
 add_executable(styx_oracle_abi_test cpp/oracle_abi_test.cpp ${STYX_GEN_HPP})
 target_include_directories(styx_oracle_abi_test PRIVATE cpp ${STYX_GEN_DIR})
@@ -181,8 +194,26 @@ set_tests_properties(m3_check_prng_mutant_shrinks m3_check_libfuzzer_mutant_shri
   PASS_REGULAR_EXPRESSION "shrunk to 2 op\\(s\\).*minimal trace 0100000000000000000000000000000000000000000000000000 ")
 set_tests_properties(m3_check_ub_mutant_shrinks PROPERTIES
   PASS_REGULAR_EXPRESSION "exit 78, [0-9]+ ops -> shrunk to 1 op\\(s\\).*minimal trace 010000000000000000ffffffffffffff7f ")
+set(STYX_CHECK_OB check Styx.OrderBook.spec --impl ${PROJECT_SOURCE_DIR}/cpp/order_book.hpp
+    --type styx::order_book::OrderBook)
+add_test(NAME m4_order_book_conformance COMMAND styx_order_book_test)
+add_test(NAME m4_order_book_mutant_is_caught COMMAND styx_order_book_mutant)
+set_tests_properties(m4_order_book_mutant_is_caught PROPERTIES
+  PASS_REGULAR_EXPRESSION "styx m4: [1-9][0-9]* mismatch"
+  FAIL_REGULAR_EXPRESSION "AddressSanitizer|UndefinedBehaviorSanitizer")
+add_test(NAME m4_check_prng COMMAND styx ${STYX_CHECK_OB} --runs 5000 --max-ops 128
+         --work ${CMAKE_BINARY_DIR}/m4/prng)
+add_test(NAME m4_check_libfuzzer COMMAND styx ${STYX_CHECK_OB} --backend libfuzzer --runs 30000
+         --work ${CMAKE_BINARY_DIR}/m4/fuzz)
+add_test(NAME m4_check_mutant_shrinks COMMAND styx ${STYX_CHECK_OB} -D STYX_M4_MUTANT --runs 5000
+         --work ${CMAKE_BINARY_DIR}/m4/mutant)
+set_tests_properties(m4_check_prng m4_check_libfuzzer PROPERTIES
+  PASS_REGULAR_EXPRESSION "styx gate 4/4 differential fuzz: ok")
+set_tests_properties(m4_check_mutant_shrinks PROPERTIES
+  PASS_REGULAR_EXPRESSION "styx shrink: exit 1, [0-9]+ ops -> shrunk to [1-4] op\\(s\\)")
 set_tests_properties(m3_check_prng m3_check_prng_mutant_shrinks m3_check_ub_mutant_shrinks
-  m3_check_libfuzzer m3_check_libfuzzer_mutant_shrinks PROPERTIES RUN_SERIAL ON TIMEOUT 600)
+  m3_check_libfuzzer m3_check_libfuzzer_mutant_shrinks m4_check_prng m4_check_libfuzzer
+  m4_check_mutant_shrinks PROPERTIES RUN_SERIAL ON TIMEOUT 600)
 
 include(GNUInstallDirs)
 install(TARGETS styx_m0 RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})

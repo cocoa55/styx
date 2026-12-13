@@ -10,6 +10,7 @@
 #include <limits>
 #include <optional>
 #include <span>
+#include <string>
 #include <string_view>
 #include <type_traits>
 #include <utility>
@@ -127,7 +128,7 @@ struct Codec<std::optional<T>> {
     if (*tag != 1U) return std::nullopt;
     auto inner = Codec<T>::decode(in);
     if (!inner) return std::nullopt;
-    return std::optional<T>{std::move(*inner)};
+    return std::optional<std::optional<T>>{std::in_place, std::move(inner)};
   }
 
   template <class R>
@@ -274,22 +275,58 @@ template <class T>
   return ok ? 0 : 1;
 }
 
-template <class T>
-[[nodiscard]] int check_mutant(std::string_view label, const std::vector<std::uint8_t>& bytes,
-                               bool accepted, const std::vector<std::uint8_t>& reencoded) {
-  const auto decoded = decode_all<T>(bytes);
-  const bool ok = accepted ? decoded && encode_bytes(*decoded) == reencoded : !decoded;
-  if (!ok) report("mutant", label);
-  return ok ? 0 : 1;
+struct MutantRow {
+  std::uint32_t input;
+  std::uint32_t input_len;
+  std::uint32_t reencoded;
+  std::uint32_t reencoded_len;
+  bool accepted;
+};
+
+struct TraceRow {
+  std::uint32_t trace;
+  std::uint32_t trace_len;
+  std::uint32_t transcript;
+  std::uint32_t transcript_len;
+};
+
+template <std::size_t N>
+[[nodiscard]] std::vector<std::uint8_t> slice(const std::array<std::uint8_t, N>& blob, std::uint32_t off,
+                                              std::uint32_t len) {
+  const auto first = blob.begin() + static_cast<std::ptrdiff_t>(off);
+  return {first, first + static_cast<std::ptrdiff_t>(len)};
 }
 
-template <class F>
-[[nodiscard]] int check_trace(std::string_view label, const std::vector<std::uint8_t>& trace,
-                              const std::vector<std::uint8_t>& transcript, F run) {
-  const auto got = run(std::span<const std::uint8_t>(trace));
-  const bool ok = got && *got == transcript;
-  if (!ok) report("trace", label);
-  return ok ? 0 : 1;
+template <class T, std::size_t N, std::size_t M>
+[[nodiscard]] int check_mutants(std::string_view label, const std::array<std::uint8_t, N>& blob,
+                                const std::array<MutantRow, M>& rows) {
+  int failures = 0;
+  for (std::size_t i = 0; i < rows.size(); ++i) {
+    const MutantRow& row = rows[i];
+    const auto decoded = decode_all<T>(slice(blob, row.input, row.input_len));
+    const bool ok = row.accepted ? decoded && encode_bytes(*decoded) == slice(blob, row.reencoded, row.reencoded_len)
+                                 : !decoded;
+    if (!ok) {
+      report("mutant", std::string(label) + "/m" + std::to_string(i));
+      ++failures;
+    }
+  }
+  return failures;
+}
+
+template <std::size_t N, std::size_t M, class F>
+[[nodiscard]] int check_traces(const std::array<std::uint8_t, N>& blob, const std::array<TraceRow, M>& rows, F run) {
+  int failures = 0;
+  for (std::size_t i = 0; i < rows.size(); ++i) {
+    const TraceRow& row = rows[i];
+    const auto trace = slice(blob, row.trace, row.trace_len);
+    const auto got = run(std::span<const std::uint8_t>(trace));
+    if (!got || *got != slice(blob, row.transcript, row.transcript_len)) {
+      report("trace", "trace" + std::to_string(i));
+      ++failures;
+    }
+  }
+  return failures;
 }
 
 }

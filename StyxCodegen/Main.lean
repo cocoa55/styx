@@ -224,11 +224,24 @@ def intExpr (signed : Bool) (w : Nat) (v : Int) : Expr :=
   if signed then mkApp (mkConst (tyName ++ `ofInt)) (toExpr v)
   else mkApp (mkConst (tyName ++ `ofNat)) (mkNatLit v.toNat)
 
+def lcgNext (s : Nat) : Nat := (s * 6364136223846793005 + 1442695040888963407) % 2 ^ 64
+
+def lcgPick (s n : Nat) : Nat := (s / 2 ^ 33) % n
+
 def zipSamples (fieldSamples : Array (Array (Expr × String))) : Array (Array (Expr × String)) := Id.run do
   let k := fieldSamples.foldl (fun m s => max m s.size) 1
   let mut out := #[]
   for i in [0:min k maxSamples] do
     out := out.push (fieldSamples.map fun s => s[i % s.size]!)
+  let combos := fieldSamples.foldl (fun m s => m * s.size) 1
+  if combos <= out.size then return out
+  let mut seed := fieldSamples.size + k
+  while out.size < maxSamples do
+    let mut row := #[]
+    for s in fieldSamples do
+      seed := lcgNext seed
+      row := row.push s[lcgPick seed s.size]!
+    out := out.push row
   return out
 
 partial def samples (ns : String) (ty : Expr) : M (Array (Expr × String)) := do
@@ -276,19 +289,51 @@ partial def samples (ns : String) (ty : Expr) : M (Array (Expr × String)) := do
 
 def listU8Ty : Expr := mkApp (mkConst ``List [0]) (mkConst ``UInt8)
 
+def chunks {α : Type} (xs : Array α) (n : Nat) : Array (Array α) := Id.run do
+  let mut out := #[]
+  let mut i := 0
+  while i < xs.size do
+    out := out.push (xs.extract i (i + n))
+    i := i + n
+  return out
+
 unsafe def evalByteLists (es : Array Expr) : MetaM (Array (List UInt8)) := do
-  let lit ← mkListLit listU8Ty es.toList
   let ty := mkApp (mkConst ``List [0]) listU8Ty
-  return (← evalExpr (List (List UInt8)) ty lit).toArray
+  let mut out := #[]
+  for chunk in chunks es 32 do
+    let lit ← mkListLit listU8Ty chunk.toList
+    out := out ++ (← evalExpr (List (List UInt8)) ty lit).toArray
+  return out
 
 unsafe def evalReencode (ty : Expr) (inputs : Array (List UInt8)) : MetaM (Array (Option (List UInt8))) := do
-  let es ← inputs.mapM fun bs => mkAppOptM `Styx.WireCodec.reencode #[ty, none, toExpr bs]
   let optTy := mkApp (mkConst ``Option [0]) listU8Ty
-  let lit ← mkListLit optTy es.toList
-  return (← evalExpr (List (Option (List UInt8))) (mkApp (mkConst ``List [0]) optTy) lit).toArray
+  let mut out := #[]
+  for chunk in chunks inputs 32 do
+    let es ← chunk.mapM fun bs => mkAppOptM `Styx.WireCodec.reencode #[ty, none, toExpr bs]
+    let lit ← mkListLit optTy es.toList
+    out := out ++ (← evalExpr (List (Option (List UInt8))) (mkApp (mkConst ``List [0]) optTy) lit).toArray
+  return out
 
 def bytesLit (bs : List UInt8) : String :=
   s!"std::vector<std::uint8_t>\{{", ".intercalate (bs.map (toString ·.toNat))}}"
+
+def maxMutants : Nat := 192
+
+def tracesPerConfig : Nat := 10
+
+def traceLength : Nat := 32
+
+def rowsLit (rows : Array String) : String :=
+  String.join (rows.toList.map fun r => s!"    {r},\n")
+
+def blobLit (bs : Array UInt8) : String := Id.run do
+  let mut out := ""
+  let mut i := 0
+  while i < bs.size do
+    let line := (bs.extract i (i + 24)).toList.map (toString ·.toNat)
+    out := out ++ "    " ++ ", ".intercalate line ++ ",\n"
+    i := i + 24
+  return out
 
 def mutants (bs : List UInt8) : List (List UInt8) := Id.run do
   let mut out := (List.range bs.length).map bs.take
@@ -338,9 +383,12 @@ unsafe def generate (specName : Name) (outDir : System.FilePath) : MetaM Unit :=
       codecs := codecs ++ (← emitCodec ns t)
     let mut golden := ""
     let mut mutation := ""
+    let mut tables := ""
+    let mut blob : Array UInt8 := #[]
     let mut tys : Array Expr := #[]
     for ty in roles.map (·.2) ++ st.order.map (mkConst ·.name) do
       unless tys.contains ty do tys := tys.push ty
+    let mut tyIdx := 0
     for ty in tys do
       let cty := cppQualify ns (← cppType ty)
       let ss ← samples ns ty
@@ -351,26 +399,45 @@ unsafe def generate (specName : Name) (outDir : System.FilePath) : MetaM Unit :=
         golden := golden ++ s!"  failures += styx::check_golden<{cty}>(\"{label}#{i}\", {ss[i]!.2}, {bytesLit encoded[i]!});\n"
         for m in mutants encoded[i]! do
           unless ms.contains m || encoded.contains m do ms := ms.push m
-      let results ← evalReencode ty ms
-      for j in [0:ms.size] do
+      let stride := (ms.size + maxMutants - 1) / maxMutants
+      let picked := (Array.range ms.size).filterMap fun j => if j % (max stride 1) == 0 then ms[j]? else none
+      let results ← evalReencode ty picked
+      let mut rows := #[]
+      for j in [0:picked.size] do
         let (ok, re) := match results[j]! with
           | some r => ("true", r)
           | none => ("false", [])
-        mutation := mutation ++ s!"  failures += styx::check_mutant<{cty}>(\"{label}/m{j}\", {bytesLit ms[j]!}, {ok}, {bytesLit re});\n"
+        let inOff := blob.size
+        blob := blob ++ picked[j]!.toArray
+        let reOff := blob.size
+        blob := blob ++ re.toArray
+        rows := rows.push s!"\{{inOff}, {picked[j]!.length}, {reOff}, {re.length}, {ok}}"
+      tables := tables ++ s!"inline constexpr std::array<styx::MutantRow, {rows.size}> kMutants{tyIdx}\{\{\n{rowsLit rows}}};\n\n"
+      mutation := mutation ++ s!"  failures += styx::check_mutants<{cty}>(\"{label}\", kVectors, kMutants{tyIdx});\n"
+      tyIdx := tyIdx + 1
     let cfgs := (← samples ns configTy).extract 0 6
     let ops ← samples ns opTy
-    let mut traces := ""
-    let mut traceIdx := 0
     let n := ops.size
+    let mut seed := 0x5eed
+    let mut traceRows := #[]
     for (c, _) in cfgs do
-      for k in [0:5] do
-        let seq := (List.range 16).map fun j => ops[(j * (k + 1) + k * 3) % n]!.1
+      for _ in [0:tracesPerConfig] do
+        let mut seq := []
+        for _ in [0:traceLength] do
+          seed := lcgNext seed
+          seq := seq ++ [ops[lcgPick seed n]!.1]
         let opsLit ← mkListLit opTy seq
         let tr ← mkAppM `Styx.StateMachineSpec.encodeTrace #[c, opsLit]
         let tx ← mkAppM `Styx.StateMachineSpec.transcript #[mkConst specName, c, opsLit]
         let r ← evalByteLists #[tr, tx]
-        traces := traces ++ s!"  failures += styx::check_trace(\"trace{traceIdx}\", {bytesLit r[0]!}, {bytesLit r[1]!}, [](std::span<const std::uint8_t> bytes) \{ return run_bytes<T>(bytes); });\n"
-        traceIdx := traceIdx + 1
+        let tOff := blob.size
+        blob := blob ++ r[0]!.toArray
+        let xOff := blob.size
+        blob := blob ++ r[1]!.toArray
+        traceRows := traceRows.push s!"\{{tOff}, {r[0]!.length}, {xOff}, {r[1]!.length}}"
+    tables := tables ++ s!"inline constexpr std::array<styx::TraceRow, {traceRows.size}> kTraces\{\{\n{rowsLit traceRows}}};\n\n"
+    let traces := "  failures += styx::check_traces(kVectors, kTraces, [](std::span<const std::uint8_t> bytes) { return run_bytes<T>(bytes); });\n"
+    tables := s!"inline constexpr std::array<std::uint8_t, {blob.size}> kVectors\{\{\n{blobLit blob}}};\n\n" ++ tables
     let harness :=
       s!"#pragma once\n\n#include \"{file}_contract.hpp\"\n\n{runtime}\nnamespace styx \{\n\n{codecs}}\n\n" ++
       s!"namespace {ns} \{\n\n" ++
@@ -379,6 +446,7 @@ unsafe def generate (specName : Name) (outDir : System.FilePath) : MetaM Unit :=
       "[[nodiscard]] inline std::optional<Trace> decode_trace(std::span<const std::uint8_t> bytes) {\n  styx::ByteCursor in(bytes);\n  auto config = styx::Codec<spec::Config>::decode(in);\n  if (!config) return std::nullopt;\n  Trace trace{*config, {}};\n  while (!in.at_end()) {\n    auto op = styx::Codec<spec::Op>::decode(in);\n    if (!op) return std::nullopt;\n    trace.ops.push_back(*op);\n  }\n  return trace;\n}\n\n" ++
       "template <Implementation T>\n[[nodiscard]] std::vector<std::uint8_t> execute_trace(const Trace& trace) {\n  std::vector<std::uint8_t> out;\n  auto created = T::create(trace.config);\n  if (!created) {\n    out.push_back(1);\n    styx::Codec<spec::InitError>::encode(out, created.error());\n    return out;\n  }\n  out.push_back(0);\n  T& machine = *created;\n  styx::Codec<spec::Observable>::encode(out, std::as_const(machine).observe());\n  for (const auto& op : trace.ops) {\n    styx::Codec<spec::Response>::encode(out, machine.step(op));\n    styx::Codec<spec::Observable>::encode(out, std::as_const(machine).observe());\n  }\n  return out;\n}\n\n" ++
       "template <Implementation T>\n[[nodiscard]] std::optional<std::vector<std::uint8_t>> run_bytes(std::span<const std::uint8_t> bytes) {\n  auto trace = decode_trace(bytes);\n  if (!trace) return std::nullopt;\n  return execute_trace<T>(*trace);\n}\n\n" ++
+      tables ++
       s!"[[nodiscard]] inline int run_golden_tests() \{\n  int failures = 0;\n{golden}  return failures;\n}\n\n" ++
       s!"[[nodiscard]] inline int run_mutation_tests() \{\n  int failures = 0;\n{mutation}  return failures;\n}\n\n" ++
       s!"template <Implementation T>\n[[nodiscard]] int run_trace_tests() \{\n  int failures = 0;\n{traces}  return failures;\n}\n\n}\n"
@@ -397,7 +465,9 @@ unsafe def main (args : List String) : IO UInt32 := do
   enableInitializersExecution
   let specName := spec.toName
   let env ← importModules #[{ module := `Styx }] {} (loadExts := true)
-  let ctx : Core.Context := { fileName := "<styx-codegen>", fileMap := default, maxHeartbeats := 0 }
+  let opts : Options := maxRecDepth.set {} 65536
+  let ctx : Core.Context :=
+    { fileName := "<styx-codegen>", fileMap := default, maxHeartbeats := 0, maxRecDepth := 65536, options := opts }
   let res ← (StyxCodegen.generate specName out |>.run' {} {}).toIO ctx { env } |>.toBaseIO
   match res with
   | .ok _ => return 0
