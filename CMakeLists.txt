@@ -36,10 +36,16 @@ add_custom_command(
 add_library(styx_hardening INTERFACE)
 target_compile_options(styx_hardening INTERFACE
   -Wall -Wextra -Werror
-  -fstack-protector-strong -fstack-clash-protection -fcf-protection=full
+  -fstack-protector-strong
   $<$<NOT:$<CONFIG:Debug>>:-D_FORTIFY_SOURCE=3>)
-target_link_options(styx_hardening INTERFACE
-  -Wl,-z,relro,-z,now,-z,noexecstack -Wl,--as-needed)
+if(UNIX AND NOT APPLE)
+  target_compile_options(styx_hardening INTERFACE -fstack-clash-protection)
+  if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64)$")
+    target_compile_options(styx_hardening INTERFACE -fcf-protection=full)
+  endif()
+  target_link_options(styx_hardening INTERFACE
+    -Wl,-z,relro,-z,now,-z,noexecstack -Wl,--as-needed)
+endif()
 if(STYX_SANITIZE)
   target_compile_options(styx_hardening INTERFACE
     -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer)
@@ -54,17 +60,26 @@ set_source_files_properties(${STYX_IR_C} PROPERTIES
   GENERATED ON
   # Lean's emitted C is not ours to lint; keep its warnings out of -Werror.
   COMPILE_OPTIONS "-w")
+if(APPLE)
+  set(STYX_RPATH_LIB "@loader_path")
+  set(STYX_RPATH_BIN "@loader_path/../lib")
+else()
+  set(STYX_RPATH_LIB "$ORIGIN")
+  set(STYX_RPATH_BIN "$ORIGIN/../lib")
+endif()
 set_target_properties(styx_ffi_bridge PROPERTIES
   C_VISIBILITY_PRESET hidden
   POSITION_INDEPENDENT_CODE ON
   BUILD_RPATH ${LEAN_LIBDIR}
-  INSTALL_RPATH "$ORIGIN")
-target_link_options(styx_ffi_bridge PRIVATE
-  # Sanitizer runtimes are only linked into the executable, so shared libs see them as undefined.
-  $<$<NOT:$<BOOL:${STYX_SANITIZE}>>:-Wl,--no-undefined> -Wl,--gc-sections
-  -Wl,--version-script=${PROJECT_SOURCE_DIR}/ffi/styx_ffi_bridge.map)
-set_property(TARGET styx_ffi_bridge APPEND PROPERTY
-  LINK_DEPENDS ${PROJECT_SOURCE_DIR}/ffi/styx_ffi_bridge.map)
+  INSTALL_RPATH "${STYX_RPATH_LIB}")
+if(UNIX AND NOT APPLE)
+  target_link_options(styx_ffi_bridge PRIVATE
+    # Sanitizer runtimes are only linked into the executable, so shared libs see them as undefined.
+    $<$<NOT:$<BOOL:${STYX_SANITIZE}>>:-Wl,--no-undefined> -Wl,--gc-sections
+    -Wl,--version-script=${PROJECT_SOURCE_DIR}/ffi/styx_ffi_bridge.map)
+  set_property(TARGET styx_ffi_bridge APPEND PROPERTY
+    LINK_DEPENDS ${PROJECT_SOURCE_DIR}/ffi/styx_ffi_bridge.map)
+endif()
 
 # ---- C++23 consumer (zero Lean headers) -----------------------------------
 add_executable(styx_m0 cpp/main.cpp)
@@ -72,8 +87,10 @@ target_compile_options(styx_m0 PRIVATE -Wconversion -Wsign-conversion)
 target_link_libraries(styx_m0 PRIVATE styx_hardening styx_ffi_bridge)
 set_target_properties(styx_m0 PROPERTIES
   POSITION_INDEPENDENT_CODE ON
-  INSTALL_RPATH "$ORIGIN/../lib")
-target_link_options(styx_m0 PRIVATE -pie)
+  INSTALL_RPATH "${STYX_RPATH_BIN}")
+if(UNIX AND NOT APPLE)
+  target_link_options(styx_m0 PRIVATE -pie)
+endif()
 
 # Mutant with a wrong increment: the differential check must reject it.
 add_executable(styx_m0_mutant cpp/main.cpp)
@@ -83,7 +100,9 @@ target_link_libraries(styx_m0_mutant PRIVATE styx_hardening styx_ffi_bridge)
 enable_testing()
 add_test(NAME m0_differential COMMAND styx_m0)
 add_test(NAME m0_mutant_is_caught COMMAND styx_m0_mutant)
-set_tests_properties(m0_mutant_is_caught PROPERTIES WILL_FAIL ON)
+set_tests_properties(m0_mutant_is_caught PROPERTIES
+  PASS_REGULAR_EXPRESSION "styx m0: [1-9][0-9]* mismatch"
+  FAIL_REGULAR_EXPRESSION "AddressSanitizer|UndefinedBehaviorSanitizer")
 
 include(GNUInstallDirs)
 install(TARGETS styx_m0 RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
