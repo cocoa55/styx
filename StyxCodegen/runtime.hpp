@@ -94,14 +94,28 @@ struct Codec<T> {
 
   template <class R>
   static T arbitrary(R& rng) {
-    const std::uint64_t pick = rng.next_u64() % 4U;
-    if (pick == 0U) return static_cast<T>(static_cast<U>(rng.next_u64() % 17U));
-    if (pick == 1U) {
+    const std::uint64_t pick = rng.next_u64() % 10U;
+    T value{};
+    if constexpr (requires(R& r) { r.pool_pick(); }) {
+      if (pick < 4U) {
+        if (const auto reused = rng.pool_pick()) {
+          return static_cast<T>(static_cast<U>(*reused));
+        }
+      }
+    }
+    if (pick < 7U) {
+      value = static_cast<T>(static_cast<U>(rng.next_u64() % 8U));
+    } else if (pick < 9U) {
       constexpr std::array<T, 5> edges{T{0}, T{1}, std::numeric_limits<T>::max(),
                                        std::numeric_limits<T>::min(), static_cast<T>(~U{0})};
-      return edges[static_cast<std::size_t>(rng.next_u64() % edges.size())];
+      value = edges[static_cast<std::size_t>(rng.next_u64() % edges.size())];
+    } else {
+      value = static_cast<T>(static_cast<U>(rng.next_u64()));
     }
-    return static_cast<T>(static_cast<U>(rng.next_u64()));
+    if constexpr (requires(R& r, std::uint64_t v) { r.pool_remember(v); }) {
+      rng.pool_remember(static_cast<std::uint64_t>(static_cast<U>(value)));
+    }
+    return value;
   }
 };
 

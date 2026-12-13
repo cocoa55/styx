@@ -44,7 +44,32 @@ inline constexpr int kOracleError = 2;
 inline constexpr int kCrash = 79;
 inline constexpr int kUsage = 64;
 
-class SplitMix64 {
+class ValuePool {
+ public:
+  void reset_pool() noexcept {
+    len_ = 0;
+    cursor_ = 0;
+  }
+
+  void pool_remember(std::uint64_t v) noexcept {
+    pool_[cursor_] = v;
+    cursor_ = (cursor_ + 1U) % pool_.size();
+    if (len_ < pool_.size()) ++len_;
+  }
+
+  template <class R>
+  [[nodiscard]] std::optional<std::uint64_t> pick_from(R& rng) const noexcept {
+    if (len_ == 0U) return std::nullopt;
+    return pool_[static_cast<std::size_t>(rng.next_u64() % len_)];
+  }
+
+ private:
+  std::array<std::uint64_t, 8> pool_{};
+  std::size_t len_ = 0;
+  std::size_t cursor_ = 0;
+};
+
+class SplitMix64 : public ValuePool {
  public:
   explicit SplitMix64(std::uint64_t seed) noexcept : state_(seed) {}
 
@@ -55,11 +80,13 @@ class SplitMix64 {
     return z ^ (z >> 31U);
   }
 
+  [[nodiscard]] std::optional<std::uint64_t> pool_pick() noexcept { return pick_from(*this); }
+
  private:
   std::uint64_t state_;
 };
 
-class ByteRng {
+class ByteRng : public ValuePool {
  public:
   explicit ByteRng(std::span<const std::uint8_t> bytes) noexcept : bytes_(bytes) {}
 
@@ -70,6 +97,8 @@ class ByteRng {
     }
     return v;
   }
+
+  [[nodiscard]] std::optional<std::uint64_t> pool_pick() noexcept { return pick_from(*this); }
 
   [[nodiscard]] bool exhausted() const noexcept { return pos_ >= bytes_.size(); }
 
@@ -113,6 +142,7 @@ template <class H>
 
 template <class H, class R>
 [[nodiscard]] Trace<H> arbitrary_trace(R& rng, std::size_t max_ops) {
+  if constexpr (requires(R& r) { r.reset_pool(); }) rng.reset_pool();
   Trace<H> trace{Codec<typename H::Config>::arbitrary(rng), {}};
   const std::size_t n = max_ops == 0 ? 0 : static_cast<std::size_t>(rng.next_u64() % (max_ops + 1));
   for (std::size_t i = 0; i < n; ++i) trace.ops.push_back(Codec<typename H::Op>::arbitrary(rng));

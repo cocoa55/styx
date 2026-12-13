@@ -86,8 +86,13 @@ std::string snake_name(const std::string& spec) {
   return out;
 }
 
-void write_text(const fs::path& path, const std::string& text) {
-  std::ofstream out(path, std::ios::trunc);
+void write_text_if_changed(const fs::path& path, const std::string& text) {
+  if (fs::exists(path)) {
+    std::ifstream in(path, std::ios::binary);
+    const std::string existing((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    if (existing == text) return;
+  }
+  std::ofstream out(path, std::ios::trunc | std::ios::binary);
   out << text;
 }
 
@@ -155,16 +160,21 @@ int build_external(const Options& o, const fs::path& spec_root, const std::strin
                    const fs::path& gen, const fs::path& oracle) {
   const std::string mod = spec_module(o.spec);
   fs::create_directories(lake_dir);
-  fs::copy_file(fs::path(STYX_SOURCE_DIR) / "lean-toolchain", lake_dir / "lean-toolchain",
-                fs::copy_options::overwrite_existing);
-  write_text(lake_dir / "lakefile.toml",
-             "name = \"styxext\"\n\n[[require]]\nname = \"styx\"\npath = " + toml_string(STYX_SOURCE_DIR) +
-                 "\n\n[[lean_lib]]\nname = \"StyxSpecs\"\nsrcDir = " + toml_string(fs::absolute(spec_root).string()) +
-                 "\nroots = [" + toml_string(mod) + "]\n\n[[lean_lib]]\nname = \"StyxExt\"\n");
-  write_text(lake_dir / "StyxExt.lean",
-             "module\n\npublic import Styx.Oracle\npublic import " + mod +
-                 "\nmeta import Styx.OracleCmd\n\n@[expose] public section\n\nnamespace StyxExt\n\nstyx_oracle " + snake +
-                 " := _root_." + o.spec + "\n\nend StyxExt\n");
+  {
+    std::ifstream src(fs::path(STYX_SOURCE_DIR) / "lean-toolchain", std::ios::binary);
+    const std::string tc((std::istreambuf_iterator<char>(src)), std::istreambuf_iterator<char>());
+    write_text_if_changed(lake_dir / "lean-toolchain", tc);
+  }
+  write_text_if_changed(lake_dir / "lakefile.toml",
+                        "name = \"styxext\"\n\n[[require]]\nname = \"styx\"\npath = " + toml_string(STYX_SOURCE_DIR) +
+                            "\n\n[[lean_lib]]\nname = \"StyxSpecs\"\nsrcDir = " +
+                            toml_string(fs::absolute(spec_root).string()) + "\nroots = [" + toml_string(mod) +
+                            "]\n\n[[lean_lib]]\nname = \"StyxExt\"\n");
+  write_text_if_changed(
+      lake_dir / "StyxExt.lean",
+      "module\n\npublic import Styx.Oracle\npublic import " + mod +
+          "\nmeta import Styx.OracleCmd\n\n@[expose] public section\n\nnamespace StyxExt\n\nstyx_oracle " + snake +
+          " := _root_." + o.spec + "\n\nend StyxExt\n");
   int rc = run({STYX_LAKE, "build", "StyxSpecs", "StyxExt"}, lake_dir.string());
   if (rc == 0) rc = run({STYX_LAKE, "exe", "styx-codegen", o.spec, gen.string()}, lake_dir.string());
   if (rc != 0) return rc;
@@ -245,8 +255,8 @@ int check(const Options& o) {
   if (!gate(1, "spec proof + audit", rc)) return kGateFailed;
 
   const fs::path contract_tu = work / "contract_check.cpp";
-  write_text(contract_tu, "#include \"" + impl.string() + "\"\n#include \"" + snake + "_contract.hpp\"\n\n" +
-                              "static_assert(styx::" + snake + "::Implementation<" + o.type + ">);\n");
+  write_text_if_changed(contract_tu, "#include \"" + impl.string() + "\"\n#include \"" + snake + "_contract.hpp\"\n\n" +
+                                         "static_assert(styx::" + snake + "::Implementation<" + o.type + ">);\n");
   const auto flags = common_flags(o, gen, impl.parent_path());
   std::vector<std::string> compile{STYX_CXX, "-fsyntax-only", contract_tu.string()};
   compile.insert(compile.end(), flags.begin(), flags.end());
@@ -258,15 +268,16 @@ int check(const Options& o) {
   if (!gate(3, "safe-subset lint", run(tidy))) return kGateFailed;
 
   const fs::path driver_tu = work / "driver.cpp";
-  write_text(driver_tu,
-             "#include \"" + impl.string() + "\"\n#include \"" + snake + "_harness.hpp\"\n#include \"styx_check.hpp\"\n\n" +
-                 "using StyxHarness = styx::" + snake + "::Harness;\nusing StyxImpl = " + o.type + ";\n\n" +
-                 "#if defined(STYX_LIBFUZZER)\n" +
-                 "extern \"C\" int LLVMFuzzerTestOneInput(const std::uint8_t* data, std::size_t size) {\n" +
-                 "  return styx::check::fuzz_one<StyxHarness, StyxImpl>(data, size, " + o.max_ops + ");\n}\n" +
-                 "#else\nint main(int argc, char** argv) { return styx::check::main<StyxHarness, StyxImpl>(argc, argv); }\n#endif\n\n" +
-                 "extern \"C\" const char* __asan_default_options() { return \"detect_leaks=0:alloc_dealloc_mismatch=0:exitcode=77\"; }\n" +
-                 "extern \"C\" const char* __ubsan_default_options() { return \"halt_on_error=1:exitcode=78:print_stacktrace=1\"; }\n");
+  write_text_if_changed(
+      driver_tu,
+      "#include \"" + impl.string() + "\"\n#include \"" + snake + "_harness.hpp\"\n#include \"styx_check.hpp\"\n\n" +
+          "using StyxHarness = styx::" + snake + "::Harness;\nusing StyxImpl = " + o.type + ";\n\n" +
+          "#if defined(STYX_LIBFUZZER)\n" +
+          "extern \"C\" int LLVMFuzzerTestOneInput(const std::uint8_t* data, std::size_t size) {\n" +
+          "  return styx::check::fuzz_one<StyxHarness, StyxImpl>(data, size, " + o.max_ops + ");\n}\n" +
+          "#else\nint main(int argc, char** argv) { return styx::check::main<StyxHarness, StyxImpl>(argc, argv); }\n#endif\n\n" +
+          "extern \"C\" const char* __asan_default_options() { return \"detect_leaks=0:alloc_dealloc_mismatch=0:exitcode=77\"; }\n" +
+          "extern \"C\" const char* __ubsan_default_options() { return \"halt_on_error=1:exitcode=78:print_stacktrace=1\"; }\n");
   const std::vector<std::string> san{"-O1", "-g", "-fno-omit-frame-pointer", "-fno-sanitize-recover=all", "-DSTYX_SANITIZED",
                                      "-D_LIBCPP_HARDENING_MODE=_LIBCPP_HARDENING_MODE_EXTENSIVE"};
   const std::vector<std::string> link{"-L" + oracle_dir.string(), "-lstyx_oracle_" + snake,
