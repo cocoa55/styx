@@ -45,12 +45,23 @@ int run(const std::vector<std::string>& argv, const std::optional<std::string>& 
   for (auto& a : owned) args.push_back(a.data());
   args.push_back(nullptr);
   std::vector<std::string> env_owned = extra_env;
+  std::vector<std::string_view> override_keys;
+  override_keys.reserve(env_owned.size());
+  for (const auto& e : env_owned) {
+    const auto eq = e.find('=');
+    override_keys.emplace_back(e.data(), eq == std::string::npos ? e.size() : eq);
+  }
   std::vector<char*> env;
   std::size_t env_count = 0;
   for (char** e = environ; *e != nullptr; ++e) ++env_count;
   env.reserve(env_owned.size() + env_count + 1);
   for (auto& e : env_owned) env.push_back(e.data());
-  for (char** e = environ; *e != nullptr; ++e) env.push_back(*e);
+  for (char** e = environ; *e != nullptr; ++e) {
+    const std::string_view entry(*e);
+    const auto eq = entry.find('=');
+    const std::string_view key = entry.substr(0, eq == std::string_view::npos ? entry.size() : eq);
+    if (std::find(override_keys.begin(), override_keys.end(), key) == override_keys.end()) env.push_back(*e);
+  }
   env.push_back(nullptr);
   posix_spawn_file_actions_t actions;
   posix_spawn_file_actions_init(&actions);
@@ -90,10 +101,14 @@ void write_text_if_changed(const fs::path& path, const std::string& text) {
   if (fs::exists(path)) {
     std::ifstream in(path, std::ios::binary);
     const std::string existing((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
-    if (existing == text) return;
+    if (in.good() || in.eof()) {
+      if (existing == text) return;
+    }
   }
   std::ofstream out(path, std::ios::trunc | std::ios::binary);
-  out << text;
+  out.write(text.data(), static_cast<std::streamsize>(text.size()));
+  out.flush();
+  if (!out.good()) throw std::runtime_error("failed to write " + path.string());
 }
 
 bool gate(int n, const char* what, int rc) {
@@ -176,27 +191,40 @@ int build_external(const Options& o, const fs::path& spec_root, const std::strin
           "\nmeta import Styx.OracleCmd\n\n@[expose] public section\n\nnamespace StyxExt\n\nstyx_oracle " + snake +
           " := _root_." + o.spec + "\n\nend StyxExt\n");
   int rc = run({STYX_LAKE, "build", "StyxSpecs", "StyxExt"}, lake_dir.string());
-  if (rc == 0) rc = run({STYX_LAKE, "exe", "styx-codegen", o.spec, gen.string()}, lake_dir.string());
   if (rc != 0) return rc;
+  std::vector<std::string> ir_files;
+  for (const auto& entry : fs::recursive_directory_iterator(lake_dir / ".lake" / "build" / "ir")) {
+    if (entry.path().extension() == ".c") ir_files.push_back(entry.path().string());
+  }
+  const fs::path gen_contract = gen / (snake + "_contract.hpp");
+  const fs::path gen_harness = gen / (snake + "_harness.hpp");
+  std::error_code ec;
+  const auto ir_newest = newest(ir_files);
+  const auto contract_time = fs::last_write_time(gen_contract, ec);
+  const bool contract_fresh = !ec && contract_time > ir_newest;
+  const auto harness_time = fs::last_write_time(gen_harness, ec);
+  const bool harness_fresh = !ec && harness_time > ir_newest;
+  if (!contract_fresh || !harness_fresh) {
+    rc = run({STYX_LAKE, "exe", "styx-codegen", o.spec, gen.string()}, lake_dir.string());
+    if (rc != 0) return rc;
+  }
   std::vector<std::string> inputs{std::string(STYX_SOURCE_DIR) + "/ffi/styx_ffi_bridge.c",
                                   std::string(STYX_SOURCE_DIR) + "/ffi/styx_oracle.c",
                                   std::string(STYX_SOURCE_DIR) + "/ffi/styx_oracle.map"};
   for (const auto& c : split_list(STYX_IR_SOURCES)) inputs.push_back(c);
-  for (const auto& entry : fs::recursive_directory_iterator(lake_dir / ".lake" / "build" / "ir")) {
-    if (entry.path().extension() == ".c") inputs.push_back(entry.path().string());
-  }
-  std::error_code ec;
+  for (const auto& c : ir_files) inputs.push_back(c);
   const auto built = fs::last_write_time(oracle, ec);
   if (!ec && built > newest(inputs)) return 0;
-  std::vector<std::string> cc{STYX_CC, "-shared", "-fPIC", "-O2", "-w", "-pthread", "-ffunction-sections",
-                              "-fdata-sections", std::string("-I") + STYX_LEAN_INCLUDE,
-                              std::string("-I") + STYX_SOURCE_DIR + "/ffi", "-DSTYX_ORACLE=" + snake,
-                              "-DSTYX_EXTRA_INIT=runtime_initialize_styxext_StyxExt"};
+  std::vector<std::string> cc{STYX_CC, "-shared", "-fPIC", "-O2", "-w", "-pthread", "-fstack-protector-strong",
+                              "-fstack-clash-protection", "-ffunction-sections", "-fdata-sections",
+                              std::string("-I") + STYX_LEAN_INCLUDE, std::string("-I") + STYX_SOURCE_DIR + "/ffi",
+                              "-DSTYX_ORACLE=" + snake, "-DSTYX_EXTRA_INIT=runtime_initialize_styxext_StyxExt"};
   for (const auto& c : inputs) {
     if (c.ends_with(".c")) cc.push_back(c);
   }
   cc.insert(cc.end(), {"-o", oracle.string(), "-L" + std::string(STYX_LEAN_LIBDIR), "-lleanshared",
-                       std::string("-Wl,-rpath,") + STYX_LEAN_LIBDIR, "-Wl,--gc-sections",
+                       std::string("-Wl,-rpath,") + STYX_LEAN_LIBDIR, "-Wl,-z,relro,-z,now,-z,noexecstack",
+                       "-Wl,--as-needed", "-Wl,--gc-sections",
                        std::string("-Wl,--version-script=") + STYX_SOURCE_DIR + "/ffi/styx_oracle.map"});
   return run(cc);
 }
@@ -249,7 +277,9 @@ int check(const Options& o) {
     return kUsage;
   }
 
-  int rc = run({STYX_LAKE, "build"}, STYX_SOURCE_DIR);
+  const fs::path styx_codegen_bin = fs::path(STYX_SOURCE_DIR) / ".lake" / "build" / "bin" / "styx-codegen";
+  int rc = 0;
+  if (!o.spec_root || !fs::exists(styx_codegen_bin)) rc = run({STYX_LAKE, "build"}, STYX_SOURCE_DIR);
   if (rc == 0 && o.spec_root) rc = build_external(o, *o.spec_root, snake, lake_dir, gen, oracle);
   if (rc == 0 && !o.spec_root) rc = run({STYX_LAKE, "exe", "styx-codegen", o.spec, gen.string()}, STYX_SOURCE_DIR);
   if (!gate(1, "spec proof + audit", rc)) return kGateFailed;
