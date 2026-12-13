@@ -1,3 +1,7 @@
+module
+
+@[expose] public section
+
 namespace Styx.Lcg
 
 def mul : UInt64 := 6364136223846793005

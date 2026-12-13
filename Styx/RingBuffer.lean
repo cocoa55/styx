@@ -1,78 +1,35 @@
-import Styx.Spec
+module
+
+public import Styx.Spec
+meta import Styx.Deriving
+
+@[expose] public section
 
 namespace Styx.RingBuffer
 
 inductive RingBufferError where
   | full
   | empty
-  deriving Repr, BEq, DecidableEq
-
-instance : WireCodec RingBufferError where
-  encode
-    | .full  => ByteArray.mk #[0]
-    | .empty => ByteArray.mk #[1]
-  decode buf pos := do
-    let (tag, next) ← WireCodec.decode (α := UInt8) buf pos
-    match tag with
-    | 0 => .ok (.full, next)
-    | 1 => .ok (.empty, next)
-    | _ => .error s!"invalid RingBufferError tag: {tag}"
+  deriving Repr, BEq, DecidableEq, WireCodec
 
 inductive InitError where
   | zeroCapacity
-  deriving Repr, BEq, DecidableEq
-
-instance : WireCodec InitError where
-  encode
-    | .zeroCapacity => ByteArray.mk #[0]
-  decode buf pos := do
-    let (tag, next) ← WireCodec.decode (α := UInt8) buf pos
-    match tag with
-    | 0 => .ok (.zeroCapacity, next)
-    | _ => .error s!"invalid InitError tag: {tag}"
+  deriving Repr, BEq, DecidableEq, WireCodec
 
 structure Config where
   capacity : UInt64
-  deriving Repr, BEq
-
-instance : WireCodec Config where
-  encode c := WireCodec.encode c.capacity
-  decode buf pos := do
-    let (cap, next) ← WireCodec.decode (α := UInt64) buf pos
-    .ok ({ capacity := cap }, next)
+  deriving Repr, BEq, DecidableEq, WireCodec
 
 inductive Op where
   | push (value : Int64)
   | pop
   | clear
-  deriving Repr, BEq
-
-instance : WireCodec Op where
-  encode
-    | .push v => ByteArray.mk #[0] ++ WireCodec.encode v
-    | .pop    => ByteArray.mk #[1]
-    | .clear  => ByteArray.mk #[2]
-  decode buf pos := do
-    let (tag, p1) ← WireCodec.decode (α := UInt8) buf pos
-    match tag with
-    | 0 =>
-      let (v, p2) ← WireCodec.decode (α := Int64) buf p1
-      .ok (.push v, p2)
-    | 1 => .ok (.pop, p1)
-    | 2 => .ok (.clear, p1)
-    | _ => .error s!"invalid Op tag: {tag}"
+  deriving Repr, BEq, DecidableEq, WireCodec
 
 structure Observable where
   size     : UInt64
   capacity : UInt64
-  deriving Repr, BEq
-
-instance : WireCodec Observable where
-  encode o := WireCodec.encode o.size ++ WireCodec.encode o.capacity
-  decode buf pos := do
-    let (sz, p1) ← WireCodec.decode (α := UInt64) buf pos
-    let (cap, p2) ← WireCodec.decode (α := UInt64) buf p1
-    .ok ({ size := sz, capacity := cap }, p2)
+  deriving Repr, BEq, DecidableEq, WireCodec
 
 structure State where
   capacity : Nat

@@ -4,6 +4,9 @@ import Styx.Audit
 #styx_audit Styx.RingBuffer.spec
 #styx_audit Styx.RingBuffer.observe_faithful
 #styx_audit Styx.Lcg.iter_add
+#styx_audit Styx.WireCodec.decodeBytes_encodeBytes
+#styx_audit Styx.RingBuffer.Op.wire_roundtrip
+#styx_audit Styx.RingBuffer.Observable.wire_roundtrip
 
 namespace StyxTest.AuditMutants
 

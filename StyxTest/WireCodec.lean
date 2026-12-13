@@ -2,23 +2,29 @@ import Styx
 
 namespace StyxTest.WireCodec
 
-open Styx Styx.RingBuffer
+open Styx Styx.WireCodec Styx.RingBuffer
 
 def roundTrips {α : Type} [WireCodec α] [BEq α] (x : α) : Bool :=
-  match WireCodec.decodeAll (α := α) (WireCodec.encode x) with
+  match decodeBytes (α := α) (encodeBytes x) with
   | .ok y => y == x
   | .error _ => false
 
 def rejects {α : Type} [WireCodec α] (bytes : List UInt8) : Bool :=
-  match WireCodec.decodeAll (α := α) (ByteArray.mk bytes.toArray) with
+  match decodeAll (α := α) bytes with
   | .ok _ => false
   | .error _ => true
 
+example (x : Op) : decodeBytes (encodeBytes x) = .ok x := decodeBytes_encodeBytes x
+example (x : Except RingBufferError Int64) (rest : List UInt8) :
+    decode (encode x ++ rest) = .ok (x, rest) := roundtrip x rest
+
 #guard roundTrips (0 : UInt64) && roundTrips (UInt64.ofNat (2 ^ 64 - 1)) && roundTrips (0x0123456789abcdef : UInt64)
 #guard roundTrips (-1 : Int64) && roundTrips (Int64.ofInt (-(2 ^ 63))) && roundTrips (Int64.ofInt (2 ^ 63 - 1))
-#guard roundTrips true && roundTrips false && roundTrips (255 : UInt8)
-#guard (WireCodec.encode (0x0123456789abcdef : UInt64)).toList == [0xef, 0xcd, 0xab, 0x89, 0x67, 0x45, 0x23, 0x01]
-#guard (WireCodec.encode (-2 : Int64)).toList == [0xfe, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff]
+#guard roundTrips (-128 : Int8) && roundTrips (-1 : Int16) && roundTrips (0x7fffffff : Int32)
+#guard roundTrips true && roundTrips false && roundTrips (255 : UInt8) && roundTrips (0xbeef : UInt16) && roundTrips (0xdeadbeef : UInt32)
+#guard encode (0x0123456789abcdef : UInt64) == [0xef, 0xcd, 0xab, 0x89, 0x67, 0x45, 0x23, 0x01]
+#guard encode (-2 : Int64) == [0xfe, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff]
+#guard encode (0x0102 : UInt16) == [0x02, 0x01]
 
 #guard roundTrips (Op.push (-7)) && roundTrips Op.pop && roundTrips Op.clear
 #guard roundTrips RingBufferError.full && roundTrips RingBufferError.empty
@@ -27,8 +33,13 @@ def rejects {α : Type} [WireCodec α] (bytes : List UInt8) : Bool :=
 #guard roundTrips ({ size := 1, capacity := 4 } : Observable)
 #guard roundTrips (some (5 : UInt64)) && roundTrips (none : Option UInt64)
 
-#guard (WireCodec.encode (Except.ok (9 : Int64) : Except RingBufferError Int64)).toList == [0, 9, 0, 0, 0, 0, 0, 0, 0]
-#guard (WireCodec.encode (Except.error .empty : Except RingBufferError Int64)).toList == [1, 1]
+#guard encode (Op.push 1) == [0, 1, 0, 0, 0, 0, 0, 0, 0]
+#guard encode Op.pop == [1] && encode Op.clear == [2]
+#guard encode RingBufferError.full == [0] && encode RingBufferError.empty == [1]
+#guard encode ({ capacity := 2 } : Config) == [2, 0, 0, 0, 0, 0, 0, 0]
+#guard encode ({ size := 1, capacity := 2 } : Observable) == [1, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0]
+#guard encode (Except.ok (9 : Int64) : Except RingBufferError Int64) == [0, 9, 0, 0, 0, 0, 0, 0, 0]
+#guard encode (Except.error .empty : Except RingBufferError Int64) == [1, 1]
 
 #guard rejects (α := Bool) [2]
 #guard rejects (α := Bool) [1, 0]
@@ -38,6 +49,7 @@ def rejects {α : Type} [WireCodec α] (bytes : List UInt8) : Bool :=
 #guard rejects (α := Op) []
 #guard rejects (α := RingBufferError) [2]
 #guard rejects (α := InitError) [1]
+#guard rejects (α := Config) [1, 0, 0, 0, 0, 0, 0, 0, 0]
 #guard rejects (α := Option UInt8) [2, 0]
 #guard rejects (α := Except InitError UInt8) [2]
 
