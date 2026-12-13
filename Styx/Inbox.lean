@@ -11,6 +11,8 @@ structure Config where
   capacity : UInt8
   deriving Repr, BEq, WireCodec
 
+attribute [cpp_range(1, 8)] Config.capacity
+
 inductive InitError where
   | zeroCapacity
   deriving Repr, BEq, WireCodec

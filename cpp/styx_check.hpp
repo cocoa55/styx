@@ -398,7 +398,7 @@ class Shrinker {
         Bytes cand = bytes;
         cand[i] = static_cast<std::uint8_t>(mid);
         const auto decoded = decode_all<T>(cand);
-        if (decoded && rebuild(*decoded)) {
+        if (decoded && Ranges<T>::ok(*decoded) && rebuild(*decoded)) {
           bytes = cand;
           hi = mid;
         } else {

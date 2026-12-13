@@ -14,7 +14,7 @@ structure StateMachineSpec (Config State Op Response Observable InitErr : Type)
   init_ok   : ∃ c s, init c = .ok s
 ```
 - `deriving WireCodec` synthesizes Lean codecs at elaboration time (zero circular `lake` builds) + round-trip law `∀ x rest, decode (encode x ++ rest) = .ok (x, rest)`, a field of the class, so every codec carries its proof.
-- `@[cpp_range(min, max)]` clamps fuzzer `Config` bounds.
+- `attribute [cpp_range(min, max)] S.field` bounds a fixed-width integer field of structure `S` (fields cannot carry attributes directly). The C++ generator draws that field from `[min, max]` (endpoints weighted), golden samples stay in range, and the shrinker rejects out-of-range candidates. The Lean spec still decides every value it decodes.
 - Checked integer ops (`Styx.checkedAdd`/`Sub`/`Mul`) for specs that reject overflow; raw `Int64` wraps.
 
 ## 2. Type & Little-Endian Wire Table

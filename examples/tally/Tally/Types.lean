@@ -13,6 +13,8 @@ structure Config where
   limit : UInt16
   deriving Repr, BEq, WireCodec
 
+attribute [cpp_range(1, 40)] Config.limit
+
 inductive Op where
   | add (n : UInt16)
   | reset

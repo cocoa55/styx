@@ -39,6 +39,38 @@ template <class T>
 struct Codec;
 
 template <class T>
+struct Ranges {
+  static bool ok(const T& value) {
+    static_cast<void>(value);
+    return true;
+  }
+};
+
+template <class T>
+struct Ranges<std::optional<T>> {
+  static bool ok(const std::optional<T>& value) { return !value || Ranges<T>::ok(*value); }
+};
+
+template <class... Ts>
+struct Ranges<std::variant<Ts...>> {
+  static bool ok(const std::variant<Ts...>& value) {
+    return std::visit([](const auto& alt) { return Ranges<std::decay_t<decltype(alt)>>::ok(alt); }, value);
+  }
+};
+
+template <class T, class R>
+[[nodiscard]] T arbitrary_in(R& rng, T lo, T hi) {
+  using U = std::make_unsigned_t<T>;
+  const U span = static_cast<U>(static_cast<U>(hi) - static_cast<U>(lo));
+  const std::uint64_t pick = rng.next_u64() % 4U;
+  if (pick == 0U) return lo;
+  if (pick == 1U) return hi;
+  const std::uint64_t raw = rng.next_u64();
+  if (span == std::numeric_limits<U>::max()) return static_cast<T>(static_cast<U>(raw));
+  return static_cast<T>(static_cast<U>(static_cast<U>(lo) + static_cast<U>(raw % (std::uint64_t{span} + 1U))));
+}
+
+template <class T>
   requires(std::integral<T> && !std::same_as<T, bool>)
 struct Codec<T> {
   using U = std::make_unsigned_t<T>;

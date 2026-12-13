@@ -1,5 +1,6 @@
 import Lean
 import Styx.Audit
+import Styx.Range
 
 open Lean Meta
 
@@ -164,6 +165,28 @@ partial def visitUser (n : Name) : M Unit := do
 
 end
 
+def intLiteral (signed : Bool) (w : Nat) (v : Int) : String :=
+  let ty := s!"std::{if signed then "int" else "uint"}{w}_t"
+  if signed && (v == -(2 ^ (w - 1)) || v == 2 ^ (w - 1) - 1) then
+    s!"std::numeric_limits<{ty}>::{if v < 0 then "min" else "max"}()"
+  else if w == 64 then
+    s!"{ty}\{{v}{if signed then "LL" else "ULL"}}"
+  else s!"{ty}\{{v}}"
+
+def intExpr (signed : Bool) (w : Nat) (v : Int) : Expr :=
+  let tyName := Name.mkSimple s!"{if signed then "Int" else "UInt"}{w}"
+  if signed then mkApp (mkConst (tyName ++ `ofInt)) (toExpr v)
+  else mkApp (mkConst (tyName ++ `ofNat)) (mkNatLit v.toNat)
+
+def fieldRanges (n : Name) : MetaM (Array (Option (Int × Int))) := do
+  let env ← getEnv
+  unless isStructure env n do return #[]
+  return (getStructureFields env n).map fun f => Styx.Range.get? env (n ++ f)
+
+def intLiteralOf (ty : Expr) (v : Int) : Option String := do
+  let (signed, w) ← intWidth? (← ty.constName?)
+  return intLiteral signed w v
+
 def ctorStructName (ty ctor : Name) : MetaM String := do
   return (← lastName ty) ++ capitalize (← lastName ctor)
 
@@ -197,30 +220,43 @@ def emitType (t : UserType) : M String := do
 def emitCodec (ns : String) (t : UserType) : M String := do
   let name ← lastName t.name
   let q := s!"{ns}::{name}"
-  let structCodec (qn : String) (fields : Array (String × Expr)) : M String := do
+  let structCodec (qn : String) (fields : Array (String × Expr)) (ranges : Array (Option (Int × Int))) : M String := do
     let mut enc := ""
     let mut dec := ""
     let mut vals := #[]
     let mut arbs := #[]
-    for (f, ty) in fields do
+    let mut oks := #[]
+    for i in [0:fields.size] do
+      let (f, ty) := fields[i]!
       let cty ← cppType ty
       let cq := cty
       enc := enc ++ s!"    Codec<{cq}>::encode(out, value.{f});\n"
       dec := dec ++ s!"    auto {f}_ = Codec<{cq}>::decode(in);\n    if (!{f}_) return std::nullopt;\n"
       vals := vals.push s!"*{f}_"
-      arbs := arbs.push s!"Codec<{cq}>::arbitrary(rng)"
+      oks := oks.push s!"Ranges<{cq}>::ok(value.{f})"
+      match ranges[i]?.join, ranges[i]?.join.bind fun (lo, hi) => do return (← intLiteralOf ty lo, ← intLiteralOf ty hi) with
+      | some _, some (lo, hi) =>
+        arbs := arbs.push s!"arbitrary_in<{cq}>(rng, {lo}, {hi})"
+        let (tmin, tmax) := (ty.constName?.bind Styx.Range.intBounds?).getD (0, 0)
+        let (rlo, rhi) := ranges[i]!.getD (0, 0)
+        if rlo != tmin then oks := oks.push s!"value.{f} >= {lo}"
+        if rhi != tmax then oks := oks.push s!"value.{f} <= {hi}"
+      | _, _ => arbs := arbs.push s!"Codec<{cq}>::arbitrary(rng)"
     let encBody := if fields.isEmpty then "    static_cast<void>(out);\n    static_cast<void>(value);\n" else enc
     let decBody := if fields.isEmpty then "    static_cast<void>(in);\n" else dec
     let arbBody := if fields.isEmpty then "    static_cast<void>(rng);\n" else ""
-    return s!"template <>\nstruct Codec<{qn}> \{\n  static void encode(std::vector<std::uint8_t>& out, const {qn}& value) \{\n{encBody}  }\n  static std::optional<{qn}> decode(ByteCursor& in) \{\n{decBody}    return {qn}\{{", ".intercalate vals.toList}};\n  }\n  template <class R>\n  static {qn} arbitrary(R& rng) \{\n{arbBody}    return {qn}\{{", ".intercalate arbs.toList}};\n  }\n};\n\n"
+    let okBody := if oks.isEmpty then "    static_cast<void>(value);\n    return true;\n"
+      else s!"    return {" && ".intercalate oks.toList};\n"
+    let rangesSpec := s!"template <>\nstruct Ranges<{qn}> \{\n  static bool ok(const {qn}& value) \{\n{okBody}  }\n};\n\n"
+    return rangesSpec ++ s!"template <>\nstruct Codec<{qn}> \{\n  static void encode(std::vector<std::uint8_t>& out, const {qn}& value) \{\n{encBody}  }\n  static std::optional<{qn}> decode(ByteCursor& in) \{\n{decBody}    return {qn}\{{", ".intercalate vals.toList}};\n  }\n  template <class R>\n  static {qn} arbitrary(R& rng) \{\n{arbBody}    return {qn}\{{", ".intercalate arbs.toList}};\n  }\n};\n\n"
   match t.shape with
   | .enum ctors =>
     return s!"template <>\nstruct Codec<{q}> \{\n  static void encode(std::vector<std::uint8_t>& out, {q} value) \{\n    out.push_back(static_cast<std::uint8_t>(value));\n  }\n  static std::optional<{q}> decode(ByteCursor& in) \{\n    const auto tag = in.read_u8();\n    if (!tag || *tag >= {ctors.size}U) return std::nullopt;\n    return static_cast<{q}>(*tag);\n  }\n  template <class R>\n  static {q} arbitrary(R& rng) \{\n    return static_cast<{q}>(rng.next_u64() % {ctors.size}U);\n  }\n};\n\n"
-  | .struct _ fields => structCodec q fields
+  | .struct _ fields => structCodec q fields (← fieldRanges t.name)
   | .variant ctors =>
     let mut out := ""
     for (c, fs) in ctors do
-      out := out ++ (← structCodec s!"{ns}::{← ctorStructName t.name c}" fs)
+      out := out ++ (← structCodec s!"{ns}::{← ctorStructName t.name c}" fs #[])
     return out
 
 def cppQualify (_ns : String) (cty : String) : String := cty
@@ -246,19 +282,6 @@ def byteArrayExpr (bs : List UInt8) : MetaM Expr := do
 def intSamples (signed : Bool) (w : Nat) : List Int :=
   if signed then [0, 1, -1, -(2 ^ (w - 1)), 2 ^ (w - 1) - 1]
   else ([0, 1, 2 ^ w - 1, (0x0102030405060708 : Nat) % 2 ^ w] : List Nat).eraseDups.map Int.ofNat
-
-def intLiteral (signed : Bool) (w : Nat) (v : Int) : String :=
-  let ty := s!"std::{if signed then "int" else "uint"}{w}_t"
-  if signed && (v == -(2 ^ (w - 1)) || v == 2 ^ (w - 1) - 1) then
-    s!"std::numeric_limits<{ty}>::{if v < 0 then "min" else "max"}()"
-  else if w == 64 then
-    s!"{ty}\{{v}{if signed then "LL" else "ULL"}}"
-  else s!"{ty}\{{v}}"
-
-def intExpr (signed : Bool) (w : Nat) (v : Int) : Expr :=
-  let tyName := Name.mkSimple s!"{if signed then "Int" else "UInt"}{w}"
-  if signed then mkApp (mkConst (tyName ++ `ofInt)) (toExpr v)
-  else mkApp (mkConst (tyName ++ `ofNat)) (mkNatLit v.toNat)
 
 def lcgNext (s : Nat) : Nat := (s * 6364136223846793005 + 1442695040888963407) % 2 ^ 64
 
@@ -300,7 +323,16 @@ partial def samples (ns : String) (ty : Expr) : M (Array (Expr × String)) := do
     match t.shape with
     | .enum ctors => ctors.mapM fun c => do return (mkConst c, s!"{cty}::{← lastName c}")
     | .struct c fields =>
-      let fss ← fields.mapM fun (_, fty) => samples ns fty
+      let ranges ← fieldRanges n
+      let mut fss := #[]
+      for i in [0:fields.size] do
+        let fty := fields[i]!.2
+        let all ← samples ns fty
+        fss := fss.push <| match ranges[i]?.join, fty.constName?.bind intWidth? with
+          | some (lo, hi), some (signed, w) =>
+            ([lo, hi, min hi (lo + 1), (lo + hi) / 2].eraseDups.toArray.map fun v =>
+              (intExpr signed w v, intLiteral signed w v))
+          | _, _ => all
       return (zipSamples fss).map fun vs =>
         (mkAppN (mkConst c) (vs.map (·.1)), s!"{cty}\{{", ".intercalate (vs.map (·.2)).toList}}")
     | .variant ctors =>
