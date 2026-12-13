@@ -1,4 +1,8 @@
-import Styx.WireCodec
+module
+
+public import Styx.WireCodec
+
+@[expose] public section
 
 namespace Styx
 

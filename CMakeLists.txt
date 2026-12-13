@@ -62,7 +62,7 @@ target_include_directories(styx_ffi_bridge PUBLIC ffi PRIVATE ${LEAN_PREFIX}/inc
 target_link_libraries(styx_ffi_bridge PRIVATE styx_hardening ${LEAN_SHARED})
 set_source_files_properties(${STYX_IR_C} PROPERTIES
   GENERATED ON
-  COMPILE_OPTIONS "-w")
+  COMPILE_OPTIONS "-w;-ffunction-sections;-fdata-sections")
 if(APPLE)
   set(STYX_RPATH_LIB "@loader_path")
   set(STYX_RPATH_BIN "@loader_path/../lib")

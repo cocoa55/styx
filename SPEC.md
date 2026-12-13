@@ -13,7 +13,7 @@ structure StateMachineSpec (Config State Op Response Observable InitErr : Type)
   inv_step  : ∀ s op, Invariant s → Invariant (step s op).1
   init_ok   : ∃ c s, init c = .ok s
 ```
-- `deriving WireCodec` synthesizes Lean codecs at elaboration time (zero circular `lake` builds) + round-trip law `∀ x, decode (encode x) = .ok x`.
+- `deriving WireCodec` synthesizes Lean codecs at elaboration time (zero circular `lake` builds) + round-trip law `∀ x rest, decode (encode x ++ rest) = .ok (x, rest)`, a field of the class, so every codec carries its proof.
 - `@[cpp_range(min, max)]` clamps fuzzer `Config` bounds.
 - Checked integer ops (`Styx.checkedAdd`/`Sub`/`Mul`) for specs that reject overflow; raw `Int64` wraps.
 
@@ -47,7 +47,7 @@ int32_t styx_oracle_step(uint64_t h, const uint8_t* op, size_t len, uint8_t* out
 int32_t styx_oracle_observe(uint64_t h, uint8_t* out, size_t* out_len);
 void    styx_oracle_free(uint64_t h);
 ```
-- Init sequence: `lean_initialize_runtime_module()` → `initialize_<pkg>_<Entry>(1)` (as of Lean 4.36: no world arg, symbol is package-prefixed) → `lean_io_mark_end_initialization()`.
+- Init sequence: `lean_initialize_runtime_module()` → `runtime_initialize_<pkg>_<Entry>(1)` (as of Lean 4.36: no world arg, symbol is package-prefixed; spec modules are Lean `module`s that `meta import` the deriving handler, so the runtime initializer never pulls in the Lean compiler) → `lean_io_mark_end_initialization()`.
 - Transactional `step`: serialize response and verify `encoded.size <= *out_len` **before** mutating the free-list handle table.
 - Single-threaded per process (multi-core via `-jobs=N`), with a mutex at the ABI boundary as defense-in-depth.
 

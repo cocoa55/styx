@@ -6,7 +6,7 @@
 #include <stdlib.h>
 
 extern void lean_initialize_runtime_module(void);
-extern lean_object *initialize_styx_Styx(uint8_t builtin);
+extern lean_object *runtime_initialize_styx_Styx(uint8_t builtin);
 extern uint64_t styx_lean_lcg_next(uint64_t);
 extern uint64_t styx_lean_lcg_iter(uint64_t, uint64_t);
 
@@ -15,7 +15,7 @@ static int g_initialized = 0;
 
 static void runtime_init_once(void) {
   lean_initialize_runtime_module();
-  lean_object *res = initialize_styx_Styx(1);
+  lean_object *res = runtime_initialize_styx_Styx(1);
   if (!lean_io_result_is_ok(res)) {
     lean_io_result_show_error(res);
     lean_dec_ref(res);

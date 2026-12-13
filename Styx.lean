@@ -1,4 +1,6 @@
-import Styx.Lcg
-import Styx.WireCodec
-import Styx.Spec
-import Styx.RingBuffer
+module
+
+public import Styx.Lcg
+public import Styx.WireCodec
+public import Styx.Spec
+public import Styx.RingBuffer
