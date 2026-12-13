@@ -262,8 +262,16 @@ int check(const Options& o) {
   compile.insert(compile.end(), flags.begin(), flags.end());
   if (!gate(2, "contract compile", run(compile))) return kGateFailed;
 
+  std::string impl_regex;
+  for (const char ch : impl.filename().string()) {
+    if (ch == '.' || ch == '+' || ch == '*' || ch == '?' || ch == '(' || ch == ')' || ch == '[' || ch == ']' ||
+        ch == '{' || ch == '}' || ch == '^' || ch == '$' || ch == '|' || ch == '\\') {
+      impl_regex.push_back('\\');
+    }
+    impl_regex.push_back(ch);
+  }
   std::vector<std::string> tidy{STYX_CLANG_TIDY, "--quiet", std::string("--config-file=") + STYX_SOURCE_DIR + "/.clang-tidy",
-                                "--header-filter=.*", contract_tu.string(), "--"};
+                                "--header-filter=" + impl_regex + "$", contract_tu.string(), "--"};
   tidy.insert(tidy.end(), flags.begin(), flags.end());
   if (!gate(3, "safe-subset lint", run(tidy))) return kGateFailed;
 

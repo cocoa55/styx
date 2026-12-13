@@ -3,6 +3,9 @@
 #include "styx_ffi_bridge.h"
 
 #include <fcntl.h>
+#if defined(__APPLE__)
+#include <mach-o/dyld.h>
+#endif
 #include <signal.h>
 #include <spawn.h>
 #include <sys/wait.h>
@@ -340,12 +343,27 @@ inline std::string hex(const Bytes& bytes) {
   return out;
 }
 
+[[nodiscard]] inline std::string self_executable_path() {
+#if defined(__APPLE__)
+  std::uint32_t size = 0;
+  static_cast<void>(_NSGetExecutablePath(nullptr, &size));
+  std::string path(size, '\0');
+  if (_NSGetExecutablePath(path.data(), &size) == 0) {
+    path.resize(std::char_traits<char>::length(path.c_str()));
+    return path;
+  }
+  return {};
+#else
+  return "/proc/self/exe";
+#endif
+}
+
 [[nodiscard]] inline int replay_out_of_process(const std::string& path) {
   posix_spawn_file_actions_t actions;
   posix_spawn_file_actions_init(&actions);
   posix_spawn_file_actions_addopen(&actions, STDOUT_FILENO, "/dev/null", O_WRONLY, 0);
   posix_spawn_file_actions_addopen(&actions, STDERR_FILENO, "/dev/null", O_WRONLY, 0);
-  std::string self = "/proc/self/exe";
+  std::string self = self_executable_path();
   std::string flag = "--replay-trace";
   std::string arg = path;
   std::vector<char*> argv{self.data(), flag.data(), arg.data(), nullptr};
@@ -382,6 +400,9 @@ class Shrinker {
  private:
   bool fails(const Trace<H>& t) {
     ++tried_;
+    if (code_ == kMismatch) {
+      return judge<H, Impl>(t).code == kMismatch;
+    }
     write_file(scratch_, encode_trace(t));
     return replay_out_of_process(scratch_) == code_;
   }
