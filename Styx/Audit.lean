@@ -12,11 +12,14 @@ def auditAxioms (declName : Name) : CoreM Unit := do
     unless allowedAxioms.contains ax do
       throwError "styx audit failed: `{declName}` depends on disallowed axiom `{ax}`"
 
+private def isStdlib (m : Name) : Bool :=
+  (`Init).isPrefixOf m || (`Std).isPrefixOf m || (`Lean).isPrefixOf m || (`Lake).isPrefixOf m
+
 private def isLocal (env : Environment) (n : Name) : Bool :=
   match env.getModuleIdxFor? n with
   | none => true
   | some idx => match env.header.moduleNames[idx.toNat]? with
-    | some m => (`Styx).isPrefixOf m
+    | some m => !isStdlib m
     | none => false
 
 private def checkConst (env : Environment) (root n : Name) (ci : ConstantInfo) : CoreM Unit := do
