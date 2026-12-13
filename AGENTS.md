@@ -11,4 +11,4 @@
 - [x] **M1:** `StateMachineSpec` + `deriving WireCodec` + `Lean.collectAxioms` audit + `RingBuffer.lean` spec.
 - [x] **M2:** `styx-codegen` emitting `<name>_contract.hpp` + `<name>_harness.hpp` + golden wire-conformance & AST mutation tests.
 - [x] **M3:** `styx check` CLI (PRNG + `libFuzzer` backends, ASan/UBSan `-fno-sanitize-recover=all`, 4-phase out-of-process shrinker).
-- [ ] **M4:** Flagship `OrderBook` spec + C++23 implementation.
+- [x] **M4:** Flagship `OrderBook` spec + C++23 implementation.
