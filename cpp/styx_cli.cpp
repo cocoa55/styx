@@ -102,6 +102,35 @@ std::string spec_module(const std::string& spec) {
   return last == std::string::npos ? std::string() : spec.substr(0, last);
 }
 
+bool valid_spec_name(std::string_view spec) {
+  std::size_t parts = 0;
+  std::size_t start = 0;
+  while (start <= spec.size()) {
+    const std::size_t end = std::min(spec.find('.', start), spec.size());
+    const std::string_view part = spec.substr(start, end - start);
+    const auto c0 = part.empty() ? 0 : static_cast<unsigned char>(part.front());
+    if (part.empty() || (std::isalpha(c0) == 0 && c0 != '_')) return false;
+    for (const char ch : part) {
+      const auto c = static_cast<unsigned char>(ch);
+      if (std::isalnum(c) == 0 && c != '_' && c != '\'') return false;
+    }
+    ++parts;
+    start = end + 1;
+  }
+  return parts >= 2;
+}
+
+fs::file_time_type newest(const std::vector<std::string>& paths) {
+  fs::file_time_type out = fs::file_time_type::min();
+  for (const auto& p : paths) {
+    std::error_code ec;
+    const auto t = fs::last_write_time(p, ec);
+    if (ec) return fs::file_time_type::max();
+    out = std::max(out, t);
+  }
+  return out;
+}
+
 std::string toml_string(const std::string& text) {
   std::string out = "\"";
   for (const char c : text) {
@@ -139,15 +168,22 @@ int build_external(const Options& o, const fs::path& spec_root, const std::strin
   int rc = run({STYX_LAKE, "build", "StyxSpecs", "StyxExt"}, lake_dir.string());
   if (rc == 0) rc = run({STYX_LAKE, "exe", "styx-codegen", o.spec, gen.string()}, lake_dir.string());
   if (rc != 0) return rc;
+  std::vector<std::string> inputs{std::string(STYX_SOURCE_DIR) + "/ffi/styx_ffi_bridge.c",
+                                  std::string(STYX_SOURCE_DIR) + "/ffi/styx_oracle.c",
+                                  std::string(STYX_SOURCE_DIR) + "/ffi/styx_oracle.map"};
+  for (const auto& c : split_list(STYX_IR_SOURCES)) inputs.push_back(c);
+  for (const auto& entry : fs::recursive_directory_iterator(lake_dir / ".lake" / "build" / "ir")) {
+    if (entry.path().extension() == ".c") inputs.push_back(entry.path().string());
+  }
+  std::error_code ec;
+  const auto built = fs::last_write_time(oracle, ec);
+  if (!ec && built > newest(inputs)) return 0;
   std::vector<std::string> cc{STYX_CC, "-shared", "-fPIC", "-O2", "-w", "-pthread", "-ffunction-sections",
                               "-fdata-sections", std::string("-I") + STYX_LEAN_INCLUDE,
                               std::string("-I") + STYX_SOURCE_DIR + "/ffi", "-DSTYX_ORACLE=" + snake,
-                              "-DSTYX_EXTRA_INIT=runtime_initialize_styxext_StyxExt",
-                              std::string(STYX_SOURCE_DIR) + "/ffi/styx_ffi_bridge.c",
-                              std::string(STYX_SOURCE_DIR) + "/ffi/styx_oracle.c"};
-  for (const auto& c : split_list(STYX_IR_SOURCES)) cc.push_back(c);
-  for (const auto& entry : fs::recursive_directory_iterator(lake_dir / ".lake" / "build" / "ir")) {
-    if (entry.path().extension() == ".c") cc.push_back(entry.path().string());
+                              "-DSTYX_EXTRA_INIT=runtime_initialize_styxext_StyxExt"};
+  for (const auto& c : inputs) {
+    if (c.ends_with(".c")) cc.push_back(c);
   }
   cc.insert(cc.end(), {"-o", oracle.string(), "-L" + std::string(STYX_LEAN_LIBDIR), "-lleanshared",
                        std::string("-Wl,-rpath,") + STYX_LEAN_LIBDIR, "-Wl,--gc-sections",
@@ -231,7 +267,8 @@ int check(const Options& o) {
                  "#else\nint main(int argc, char** argv) { return styx::check::main<StyxHarness, StyxImpl>(argc, argv); }\n#endif\n\n" +
                  "extern \"C\" const char* __asan_default_options() { return \"detect_leaks=0:alloc_dealloc_mismatch=0:exitcode=77\"; }\n" +
                  "extern \"C\" const char* __ubsan_default_options() { return \"halt_on_error=1:exitcode=78:print_stacktrace=1\"; }\n");
-  const std::vector<std::string> san{"-O1", "-g", "-fno-omit-frame-pointer", "-fno-sanitize-recover=all", "-DSTYX_SANITIZED"};
+  const std::vector<std::string> san{"-O1", "-g", "-fno-omit-frame-pointer", "-fno-sanitize-recover=all", "-DSTYX_SANITIZED",
+                                     "-D_LIBCPP_HARDENING_MODE=_LIBCPP_HARDENING_MODE_EXTENSIVE"};
   const std::vector<std::string> link{"-L" + oracle_dir.string(), "-lstyx_oracle_" + snake,
                                       "-Wl,-rpath," + oracle_dir.string() + ":" + STYX_LEAN_LIBDIR};
   const fs::path driver = work / "driver";
@@ -336,7 +373,7 @@ int main(int argc, char** argv) try {
       return usage();
     }
   }
-  if (o.impl.empty() || o.type.empty()) return usage();
+  if (o.impl.empty() || o.type.empty() || !valid_spec_name(o.spec)) return usage();
   for (const std::string& n : {o.runs, o.seed, o.max_ops}) {
     if (n.empty() || n.find_first_not_of("0123456789") != std::string::npos) return usage();
   }

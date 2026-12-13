@@ -57,7 +57,7 @@ void    styx_oracle_free(uint64_t h);
 1. **Spec Proof + Audit:** `lake build` + `Lean.collectAxioms` (ban `sorryAx`) + `ConstantInfo` check (ban `partial`/`unsafe`).
 2. **Contract Compile:** `clang++ -std=c++23 -Wall -Wextra -Werror`.
 3. **Safe-Subset Lint:** `clang-tidy` (no raw owning pointers, C-style casts, narrowing).
-4. **Diff Fuzz + Sanitizers:** PRNG (default) or `libFuzzer` with `-fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer`, `UBSAN_OPTIONS=halt_on_error=1:exitcode=78`, `ASAN_OPTIONS=detect_leaks=0:alloc_dealloc_mismatch=0:exitcode=77`. An uncaught exception or `abort` in the implementation exits 79.
+4. **Diff Fuzz + Sanitizers:** PRNG (default) or `libFuzzer` with `-fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer`, `UBSAN_OPTIONS=halt_on_error=1:exitcode=78`, `ASAN_OPTIONS=detect_leaks=0:alloc_dealloc_mismatch=0:exitcode=77`. Drivers build with `_LIBCPP_HARDENING_MODE_EXTENSIVE`. An uncaught exception, `abort`, or libc++ hardening trap in the implementation exits 79.
 - **Shrinker (in-process or `--replay-trace` on exit 77/78/79):** (1) truncate at `divergence_step` → (2) binary-search `Config` → (3) `ddmin` over `ops` → (4) shrink `Op` payloads.
 - The minimal trace is printed op by op, spec vs implementation, by `styx-codegen --explain <spec> <trace> [impl-transcript]` (needs `Repr` on the spec's wire types).
 

@@ -282,6 +282,8 @@ inline void install_crash_handlers() {
   sa.sa_handler = on_abort;
   sigemptyset(&sa.sa_mask);
   sigaction(SIGABRT, &sa, nullptr);
+  sigaction(SIGILL, &sa, nullptr);
+  sigaction(SIGTRAP, &sa, nullptr);
 }
 
 template <class H, class Impl>
