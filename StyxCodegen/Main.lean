@@ -1,0 +1,398 @@
+import Lean
+
+open Lean Meta
+
+namespace StyxCodegen
+
+inductive Shape where
+  | enum (ctors : Array Name)
+  | struct (ctor : Name) (fields : Array (String × Expr))
+  | variant (ctors : Array (Name × Array (String × Expr)))
+
+structure UserType where
+  name : Name
+  shape : Shape
+
+structure State where
+  order : Array UserType := #[]
+  done : NameSet := {}
+  active : NameSet := {}
+  cppNames : Std.HashMap String Name := {}
+  ns : String := ""
+
+abbrev M := StateT State MetaM
+
+def cppKeywords : List String :=
+  ["alignas", "alignof", "and", "and_eq", "asm", "auto", "bitand", "bitor", "bool", "break", "case",
+   "catch", "char", "char8_t", "char16_t", "char32_t", "class", "compl", "concept", "const",
+   "consteval", "constexpr", "constinit", "const_cast", "continue", "co_await", "co_return",
+   "co_yield", "decltype", "default", "delete", "do", "double", "dynamic_cast", "else", "enum",
+   "explicit", "export", "extern", "false", "float", "for", "friend", "goto", "if", "inline", "int",
+   "long", "mutable", "namespace", "new", "noexcept", "not", "not_eq", "nullptr", "operator", "or",
+   "or_eq", "private", "protected", "public", "register", "reinterpret_cast", "requires", "return",
+   "short", "signed", "sizeof", "static", "static_assert", "static_cast", "struct", "switch",
+   "template", "this", "thread_local", "throw", "true", "try", "typedef", "typeid", "typename",
+   "union", "unsigned", "using", "virtual", "void", "volatile", "wchar_t", "while", "xor", "xor_eq"]
+
+def ident (s : String) : MetaM String := do
+  let ok := !s.isEmpty && (s.front.isAlpha || s.front == '_') &&
+    s.all (fun c => c.isAlphanum || c == '_') && s.all (fun c : Char => c.toNat < 128)
+  unless ok do throwError "styx-codegen: `{s}` is not a valid C++ identifier"
+  return if cppKeywords.contains s then s ++ "_" else s
+
+def lastName (n : Name) : MetaM String := do
+  match n with
+  | .str _ s => ident s
+  | _ => throwError "styx-codegen: unsupported name `{n}`"
+
+def capitalize (s : String) : String :=
+  match s.toList with
+  | c :: cs => String.ofList (c.toUpper :: cs)
+  | [] => s
+
+def snake (s : String) : String := Id.run do
+  let mut out := ""
+  let mut first := true
+  for c in s.toList do
+    if c.isUpper then
+      unless first do out := out.push '_'
+      out := out.push c.toLower
+    else
+      out := out.push c
+    first := false
+  return out
+
+def intWidth? : Name → Option (Bool × Nat)
+  | ``UInt8 => some (false, 8)
+  | ``UInt16 => some (false, 16)
+  | ``UInt32 => some (false, 32)
+  | ``UInt64 => some (false, 64)
+  | ``Int8 => some (true, 8)
+  | ``Int16 => some (true, 16)
+  | ``Int32 => some (true, 32)
+  | ``Int64 => some (true, 64)
+  | _ => none
+
+def isUnit (ty : Expr) : Bool :=
+  ty.isConstOf ``Unit || ty.isAppOfArity ``PUnit 0 || ty.getAppFn.isConstOf ``PUnit
+
+def ctorFields (ctor : Name) : MetaM (Array (String × Expr)) := do
+  let info ← getConstInfoCtor ctor
+  forallTelescopeReducing info.type fun args _ => do
+    let mut out := #[]
+    for i in [info.numParams:args.size] do
+      let arg := args[i]!
+      let decl ← arg.fvarId!.getDecl
+      let raw := decl.userName.eraseMacroScopes
+      let nm ← match raw with
+        | .str .anonymous s =>
+          if s.all (fun c => c.isAlphanum || c == '_') && s.all (fun c : Char => c.toNat < 128) && !s.isEmpty
+            then ident s else pure s!"f{i - info.numParams}"
+        | _ => pure s!"f{i - info.numParams}"
+      let ty ← instantiateMVars decl.type
+      if ty.hasFVar then throwError "styx-codegen: dependent field in `{ctor}` is not supported"
+      out := out.push (nm, ty)
+    return out
+
+mutual
+
+partial def cppType (ty : Expr) : M String := do
+  let ty ← instantiateMVars ty
+  let fn := ty.getAppFn
+  let args := ty.getAppArgs
+  match fn.constName?, args.size with
+  | some n, 0 =>
+    if let some (signed, w) := intWidth? n then
+      return s!"std::{if signed then "int" else "uint"}{w}_t"
+    if n == ``Bool then return "bool"
+    if n == ``Unit || n == ``PUnit then return "std::monostate"
+    visitUser n
+    return s!"{(← get).ns}::{← lastName n}"
+  | some ``PUnit, _ => return "std::monostate"
+  | some ``Option, 1 => return s!"std::optional<{← cppType args[0]!}>"
+  | some ``Except, 2 =>
+    let e ← cppType args[0]!
+    if isUnit args[1]! then return s!"std::expected<void, {e}>"
+    return s!"std::expected<{← cppType args[1]!}, {e}>"
+  | _, _ => throwError "styx-codegen: type `{ty}` has no C++ mapping"
+
+partial def visitUser (n : Name) : M Unit := do
+  let st ← get
+  if st.done.contains n then return
+  if st.active.contains n then throwError "styx-codegen: `{n}` is recursive"
+  let env ← getEnv
+  let some (.inductInfo ind) := env.find? n
+    | throwError "styx-codegen: `{n}` is not an inductive type"
+  unless ind.numParams == 0 && ind.numIndices == 0 && !ind.isRec do
+    throwError "styx-codegen: `{n}` must be a non-recursive type without parameters"
+  let cpp ← lastName n
+  if let some other := st.cppNames.get? cpp then
+    throwError "styx-codegen: `{n}` and `{other}` both map to C++ name `{cpp}`"
+  modify fun st => { st with active := st.active.insert n, cppNames := st.cppNames.insert cpp n }
+  let ctors ← ind.ctors.toArray.mapM fun c => do return (c, ← ctorFields c)
+  for (_, fs) in ctors do
+    for (_, fty) in fs do
+      discard <| cppType fty
+  let shape :=
+    if isStructure env n then Shape.struct ctors[0]!.1 ctors[0]!.2
+    else if ctors.all (·.2.isEmpty) then Shape.enum (ctors.map (·.1))
+    else Shape.variant ctors
+  modify fun st => { st with
+    active := st.active.erase n, done := st.done.insert n,
+    order := st.order.push { name := n, shape } }
+
+end
+
+def ctorStructName (ty ctor : Name) : MetaM String := do
+  return (← lastName ty) ++ capitalize (← lastName ctor)
+
+def emitFields (fields : Array (String × Expr)) : M String := do
+  let mut out := ""
+  for (f, ty) in fields do
+    out := out ++ s!"  {← cppType ty} {f}\{};\n"
+  return out
+
+def emitStruct (name : String) (fields : Array (String × Expr)) : M String := do
+  return s!"struct {name} \{\n{← emitFields fields}  friend bool operator==(const {name}&, const {name}&) = default;\n};\n\n"
+
+def emitType (t : UserType) : M String := do
+  let name ← lastName t.name
+  match t.shape with
+  | .enum ctors =>
+    let mut members := #[]
+    for i in [0:ctors.size] do
+      members := members.push s!"  {← lastName ctors[i]!} = {i},"
+    return s!"enum class {name} : std::uint8_t \{\n{"\n".intercalate members.toList}\n};\n\n"
+  | .struct _ fields => emitStruct name fields
+  | .variant ctors =>
+    let mut out := ""
+    let mut alts := #[]
+    for (c, fs) in ctors do
+      let cs ← ctorStructName t.name c
+      out := out ++ (← emitStruct cs fs)
+      alts := alts.push cs
+    return out ++ s!"using {name} = std::variant<{", ".intercalate alts.toList}>;\n\n"
+
+def emitCodec (ns : String) (t : UserType) : M String := do
+  let name ← lastName t.name
+  let q := s!"{ns}::{name}"
+  let structCodec (qn : String) (fields : Array (String × Expr)) : M String := do
+    let mut enc := ""
+    let mut dec := ""
+    let mut vals := #[]
+    for (f, ty) in fields do
+      let cty ← cppType ty
+      let cq := cty
+      enc := enc ++ s!"    Codec<{cq}>::encode(out, value.{f});\n"
+      dec := dec ++ s!"    auto {f}_ = Codec<{cq}>::decode(in);\n    if (!{f}_) return std::nullopt;\n"
+      vals := vals.push s!"*{f}_"
+    let encBody := if fields.isEmpty then "    static_cast<void>(out);\n    static_cast<void>(value);\n" else enc
+    let decBody := if fields.isEmpty then "    static_cast<void>(in);\n" else dec
+    return s!"template <>\nstruct Codec<{qn}> \{\n  static void encode(std::vector<std::uint8_t>& out, const {qn}& value) \{\n{encBody}  }\n  static std::optional<{qn}> decode(ByteCursor& in) \{\n{decBody}    return {qn}\{{", ".intercalate vals.toList}};\n  }\n};\n\n"
+  match t.shape with
+  | .enum ctors =>
+    return s!"template <>\nstruct Codec<{q}> \{\n  static void encode(std::vector<std::uint8_t>& out, {q} value) \{\n    out.push_back(static_cast<std::uint8_t>(value));\n  }\n  static std::optional<{q}> decode(ByteCursor& in) \{\n    const auto tag = in.read_u8();\n    if (!tag || *tag >= {ctors.size}U) return std::nullopt;\n    return static_cast<{q}>(*tag);\n  }\n};\n\n"
+  | .struct _ fields => structCodec q fields
+  | .variant ctors =>
+    let mut out := ""
+    for (c, fs) in ctors do
+      out := out ++ (← structCodec s!"{ns}::{← ctorStructName t.name c}" fs)
+    return out
+
+def cppQualify (_ns : String) (cty : String) : String := cty
+
+def maxSamples : Nat := 24
+
+def intSamples (signed : Bool) (w : Nat) : List Int :=
+  if signed then [0, 1, -1, -(2 ^ (w - 1)), 2 ^ (w - 1) - 1]
+  else ([0, 1, 2 ^ w - 1, (0x0102030405060708 : Nat) % 2 ^ w] : List Nat).eraseDups.map Int.ofNat
+
+def intLiteral (signed : Bool) (w : Nat) (v : Int) : String :=
+  let ty := s!"std::{if signed then "int" else "uint"}{w}_t"
+  if signed && (v == -(2 ^ (w - 1)) || v == 2 ^ (w - 1) - 1) then
+    s!"std::numeric_limits<{ty}>::{if v < 0 then "min" else "max"}()"
+  else if w == 64 then
+    s!"{ty}\{{v}{if signed then "LL" else "ULL"}}"
+  else s!"{ty}\{{v}}"
+
+def intExpr (signed : Bool) (w : Nat) (v : Int) : Expr :=
+  let tyName := Name.mkSimple s!"{if signed then "Int" else "UInt"}{w}"
+  if signed then mkApp (mkConst (tyName ++ `ofInt)) (toExpr v)
+  else mkApp (mkConst (tyName ++ `ofNat)) (mkNatLit v.toNat)
+
+def zipSamples (fieldSamples : Array (Array (Expr × String))) : Array (Array (Expr × String)) := Id.run do
+  let k := fieldSamples.foldl (fun m s => max m s.size) 1
+  let mut out := #[]
+  for i in [0:min k maxSamples] do
+    out := out.push (fieldSamples.map fun s => s[i % s.size]!)
+  return out
+
+partial def samples (ns : String) (ty : Expr) : M (Array (Expr × String)) := do
+  let ty ← instantiateMVars ty
+  let fn := ty.getAppFn
+  let args := ty.getAppArgs
+  let cty := cppQualify ns (← cppType ty)
+  match fn.constName?, args.size with
+  | some n, 0 =>
+    if let some (signed, w) := intWidth? n then
+      return (intSamples signed w).toArray.map fun v => (intExpr signed w v, intLiteral signed w v)
+    if n == ``Bool then return #[(mkConst ``false, "false"), (mkConst ``true, "true")]
+    if n == ``Unit then return #[(mkConst ``Unit.unit, "std::monostate{}")]
+    let st ← get
+    let some t := st.order.find? (·.name == n) | throwError "styx-codegen: unknown type `{n}`"
+    match t.shape with
+    | .enum ctors => ctors.mapM fun c => do return (mkConst c, s!"{cty}::{← lastName c}")
+    | .struct c fields =>
+      let fss ← fields.mapM fun (_, fty) => samples ns fty
+      return (zipSamples fss).map fun vs =>
+        (mkAppN (mkConst c) (vs.map (·.1)), s!"{cty}\{{", ".intercalate (vs.map (·.2)).toList}}")
+    | .variant ctors =>
+      let mut out := #[]
+      for (c, fields) in ctors do
+        let cs := s!"{ns}::{← ctorStructName n c}"
+        let fss ← fields.mapM fun (_, fty) => samples ns fty
+        for vs in zipSamples fss do
+          out := out.push (mkAppN (mkConst c) (vs.map (·.1)),
+            s!"{cty}\{{cs}\{{", ".intercalate (vs.map (·.2)).toList}}}")
+      return out
+  | some ``Option, 1 =>
+    let inner ← samples ns args[0]!
+    let somes := inner.map fun (e, s) => (mkApp2 (mkConst ``Option.some [0]) args[0]! e, s!"{cty}\{{s}}")
+    return (#[(mkApp (mkConst ``Option.none [0]) args[0]!, s!"{cty}\{std::nullopt}")] ++ somes).extract 0 maxSamples
+  | some ``Except, 2 =>
+    let es ← samples ns args[0]!
+    let oks ← samples ns args[1]!
+    let okSamples := oks.map fun (e, s) =>
+      (mkApp3 (mkConst ``Except.ok [0, 0]) args[0]! args[1]! e,
+        if isUnit args[1]! then s!"{cty}\{}" else s!"{cty}\{{s}}")
+    let errSamples := es.map fun (e, s) =>
+      (mkApp3 (mkConst ``Except.error [0, 0]) args[0]! args[1]! e, s!"{cty}\{std::unexpect, {s}}")
+    return (okSamples ++ errSamples).extract 0 maxSamples
+  | _, _ => throwError "styx-codegen: no samples for `{ty}`"
+
+def listU8Ty : Expr := mkApp (mkConst ``List [0]) (mkConst ``UInt8)
+
+unsafe def evalByteLists (es : Array Expr) : MetaM (Array (List UInt8)) := do
+  let lit ← mkListLit listU8Ty es.toList
+  let ty := mkApp (mkConst ``List [0]) listU8Ty
+  return (← evalExpr (List (List UInt8)) ty lit).toArray
+
+unsafe def evalReencode (ty : Expr) (inputs : Array (List UInt8)) : MetaM (Array (Option (List UInt8))) := do
+  let es ← inputs.mapM fun bs => mkAppOptM `Styx.WireCodec.reencode #[ty, none, toExpr bs]
+  let optTy := mkApp (mkConst ``Option [0]) listU8Ty
+  let lit ← mkListLit optTy es.toList
+  return (← evalExpr (List (Option (List UInt8))) (mkApp (mkConst ``List [0]) optTy) lit).toArray
+
+def bytesLit (bs : List UInt8) : String :=
+  s!"std::vector<std::uint8_t>\{{", ".intercalate (bs.map (toString ·.toNat))}}"
+
+def mutants (bs : List UInt8) : List (List UInt8) := Id.run do
+  let mut out := (List.range bs.length).map bs.take
+  out := out ++ [bs ++ [0]]
+  for i in [0:bs.length] do
+    let b := bs[i]!
+    for v in [0, 0xff, b + 1] do
+      if v != b then out := out ++ [bs.set i v]
+  return out
+
+def runtime : String := include_str "runtime.hpp"
+
+unsafe def generate (specName : Name) (outDir : System.FilePath) : MetaM Unit := do
+  let info ← getConstInfo specName
+  let specTy ← whnfR info.type
+  unless specTy.isAppOf `Styx.StateMachineSpec do
+    throwError "styx-codegen: `{specName}` is not a Styx.StateMachineSpec"
+  let a := specTy.getAppArgs
+  let (configTy, opTy, responseTy, observableTy, initErrTy) := (a[0]!, a[2]!, a[3]!, a[4]!, a[5]!)
+  let specPrefix := specName.getPrefix
+  let base ← lastName specPrefix
+  let file := snake base
+  let ns := s!"styx::{file}"
+  let go : M (String × String) := do
+    let roles := #[("Config", configTy), ("Op", opTy), ("Response", responseTy),
+      ("Observable", observableTy), ("InitError", initErrTy)]
+    let mut roleTys := #[]
+    for (r, ty) in roles do
+      roleTys := roleTys.push (r, ← cppType ty)
+    let st ← get
+    let mut types := ""
+    for t in st.order do
+      types := types ++ (← emitType t)
+    let mut aliases := ""
+    for (r, c) in roleTys do
+      aliases := aliases ++ s!"using {r} = {cppQualify ns c};\n"
+    let contract :=
+      "#pragma once\n\n#include <concepts>\n#include <cstdint>\n#include <expected>\n#include <optional>\n#include <variant>\n\n" ++
+      s!"namespace {ns} \{\n\n{types}namespace spec \{\n{aliases}}\n\n" ++
+      "template <class T>\nconcept Implementation =\n    std::movable<T> &&\n" ++
+      "    requires(const spec::Config& config) {\n      { T::create(config) } -> std::same_as<std::expected<T, spec::InitError>>;\n    } &&\n" ++
+      "    requires(T& machine, const spec::Op& op) {\n      { machine.step(op) } -> std::same_as<spec::Response>;\n    } &&\n" ++
+      "    requires(const T& machine) {\n      { machine.observe() } -> std::same_as<spec::Observable>;\n    };\n\n}\n"
+    let mut codecs := ""
+    for t in st.order do
+      codecs := codecs ++ (← emitCodec ns t)
+    let mut golden := ""
+    let mut mutation := ""
+    let mut tys : Array Expr := #[]
+    for ty in roles.map (·.2) ++ st.order.map (mkConst ·.name) do
+      unless tys.contains ty do tys := tys.push ty
+    for ty in tys do
+      let cty := cppQualify ns (← cppType ty)
+      let ss ← samples ns ty
+      let encoded ← evalByteLists (← ss.mapM fun (e, _) => mkAppM `Styx.WireCodec.encode #[e])
+      let label := s!"{← ppExpr ty}"
+      let mut ms : Array (List UInt8) := #[]
+      for i in [0:ss.size] do
+        golden := golden ++ s!"  failures += styx::check_golden<{cty}>(\"{label}#{i}\", {ss[i]!.2}, {bytesLit encoded[i]!});\n"
+        for m in mutants encoded[i]! do
+          unless ms.contains m || encoded.contains m do ms := ms.push m
+      let results ← evalReencode ty ms
+      for j in [0:ms.size] do
+        let (ok, re) := match results[j]! with
+          | some r => ("true", r)
+          | none => ("false", [])
+        mutation := mutation ++ s!"  failures += styx::check_mutant<{cty}>(\"{label}/m{j}\", {bytesLit ms[j]!}, {ok}, {bytesLit re});\n"
+    let cfgs := (← samples ns configTy).extract 0 6
+    let ops ← samples ns opTy
+    let mut traces := ""
+    let mut traceIdx := 0
+    let n := ops.size
+    for (c, _) in cfgs do
+      for k in [0:5] do
+        let seq := (List.range 16).map fun j => ops[(j * (k + 1) + k * 3) % n]!.1
+        let opsLit ← mkListLit opTy seq
+        let tr ← mkAppM `Styx.StateMachineSpec.encodeTrace #[c, opsLit]
+        let tx ← mkAppM `Styx.StateMachineSpec.transcript #[mkConst specName, c, opsLit]
+        let r ← evalByteLists #[tr, tx]
+        traces := traces ++ s!"  failures += styx::check_trace(\"trace{traceIdx}\", {bytesLit r[0]!}, {bytesLit r[1]!}, [](std::span<const std::uint8_t> bytes) \{ return run_bytes<T>(bytes); });\n"
+        traceIdx := traceIdx + 1
+    let harness :=
+      s!"#pragma once\n\n#include \"{file}_contract.hpp\"\n\n{runtime}\nnamespace styx \{\n\n{codecs}}\n\n" ++
+      s!"namespace {ns} \{\n\n" ++
+      "struct Trace {\n  spec::Config config{};\n  std::vector<spec::Op> ops;\n};\n\n" ++
+      "[[nodiscard]] inline std::optional<Trace> decode_trace(std::span<const std::uint8_t> bytes) {\n  styx::ByteCursor in(bytes);\n  auto config = styx::Codec<spec::Config>::decode(in);\n  if (!config) return std::nullopt;\n  Trace trace{*config, {}};\n  while (!in.at_end()) {\n    auto op = styx::Codec<spec::Op>::decode(in);\n    if (!op) return std::nullopt;\n    trace.ops.push_back(*op);\n  }\n  return trace;\n}\n\n" ++
+      "template <Implementation T>\n[[nodiscard]] std::vector<std::uint8_t> execute_trace(const Trace& trace) {\n  std::vector<std::uint8_t> out;\n  auto created = T::create(trace.config);\n  if (!created) {\n    out.push_back(1);\n    styx::Codec<spec::InitError>::encode(out, created.error());\n    return out;\n  }\n  out.push_back(0);\n  T& machine = *created;\n  styx::Codec<spec::Observable>::encode(out, std::as_const(machine).observe());\n  for (const auto& op : trace.ops) {\n    styx::Codec<spec::Response>::encode(out, machine.step(op));\n    styx::Codec<spec::Observable>::encode(out, std::as_const(machine).observe());\n  }\n  return out;\n}\n\n" ++
+      "template <Implementation T>\n[[nodiscard]] std::optional<std::vector<std::uint8_t>> run_bytes(std::span<const std::uint8_t> bytes) {\n  auto trace = decode_trace(bytes);\n  if (!trace) return std::nullopt;\n  return execute_trace<T>(*trace);\n}\n\n" ++
+      s!"[[nodiscard]] inline int run_golden_tests() \{\n  int failures = 0;\n{golden}  return failures;\n}\n\n" ++
+      s!"[[nodiscard]] inline int run_mutation_tests() \{\n  int failures = 0;\n{mutation}  return failures;\n}\n\n" ++
+      s!"template <Implementation T>\n[[nodiscard]] int run_trace_tests() \{\n  int failures = 0;\n{traces}  return failures;\n}\n\n}\n"
+    return (contract, harness)
+  let ((contract, harness), _) ← go.run { ns }
+  IO.FS.createDirAll outDir
+  IO.FS.writeFile (outDir / s!"{file}_contract.hpp") contract
+  IO.FS.writeFile (outDir / s!"{file}_harness.hpp") harness
+
+end StyxCodegen
+
+unsafe def main (args : List String) : IO UInt32 := do
+  let [spec, out] := args
+    | IO.eprintln "usage: styx-codegen <spec-decl> <out-dir>"; return 2
+  initSearchPath (← findSysroot)
+  enableInitializersExecution
+  let specName := spec.toName
+  let env ← importModules #[{ module := `Styx }] {} (loadExts := true)
+  let ctx : Core.Context := { fileName := "<styx-codegen>", fileMap := default, maxHeartbeats := 0 }
+  let res ← (StyxCodegen.generate specName out |>.run' {} {}).toIO ctx { env } |>.toBaseIO
+  match res with
+  | .ok _ => return 0
+  | .error e => IO.eprintln s!"styx-codegen: {e}"; return 1

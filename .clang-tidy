@@ -8,4 +8,4 @@ Checks: >
   cppcoreguidelines-init-variables,
   performance-*
 WarningsAsErrors: '*'
-HeaderFilterRegex: '^(cpp|ffi)/'
+HeaderFilterRegex: '(^|/)(cpp|ffi|gen)/'

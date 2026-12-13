@@ -36,6 +36,7 @@ All C++ codecs use `std::memcpy` / byte shifts (no pointer casts).
 Imports compiled `.olean` and emits **only** C++23:
 - `<name>_contract.hpp`: types + `concept` requiring `std::movable<T>`, split `requires(T&, const T&)`, strict `std::same_as` returns.
 - `<name>_harness.hpp`: self-contained `styx::ByteCursor` (no `FuzzedDataProvider`), `decode_trace`, `execute_trace`, golden wire tests, and AST-driven structural mutation tests.
+- Trace bytes: `Config` then `Op`s to end of input. Transcript: `0x00 Observable (Response Observable)*`, or `0x01 InitErr`; Lean's `StateMachineSpec.transcript` is the reference.
 
 ## 4. Transactional 5-Function C ABI (`styx_ffi_bridge.c`)
 ```c
