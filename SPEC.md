@@ -1,0 +1,59 @@
+# styx v1.0 — Hardened Spec
+
+## 1. Lean 4 Spec (`StateMachineSpec`)
+```lean
+structure StateMachineSpec (Config State Op Response Observable InitErr : Type)
+    [WireCodec Config] [WireCodec Op] [WireCodec Response]
+    [WireCodec Observable] [WireCodec InitErr] where
+  init      : Config → Except InitErr State
+  step      : State → Op → State × Response
+  observe   : State → Observable
+  Invariant : State → Prop
+  inv_init  : ∀ c s, init c = .ok s → Invariant s
+  inv_step  : ∀ s op, Invariant s → Invariant (step s op).1
+  init_ok   : ∃ c s, init c = .ok s
+```
+- `deriving WireCodec` synthesizes Lean codecs at elaboration time (zero circular `lake` builds) + round-trip law `∀ x, decode (encode x) = .ok x`.
+- `@[cpp_range(min, max)]` clamps fuzzer `Config` bounds.
+- Checked integer ops (`Styx.checkedAdd`/`Sub`/`Mul`) for specs that reject overflow; raw `Int64` wraps.
+
+## 2. Type & Little-Endian Wire Table
+All C++ codecs use `std::memcpy` / byte shifts (no pointer casts).
+- `Unit` → `void` (0 bytes, inside `std::expected<void, E>`)
+- `Bool` → `bool` (1 byte `0x00`/`0x01`)
+- `UInt8`..`UInt64` / `Int8`..`Int64` → fixed-width LE (`Nat`/`Int` rejected at boundary)
+- `Float` → `double` (IEEE-754 LE; canonical NaN `0x7ff8000000000000ULL`; `-0.0 == +0.0`)
+- `String` → `std::string` (`u32` len + valid UTF-8)
+- `ByteArray` → `std::vector<std::uint8_t>` (`u32` len + raw bytes)
+- `Option T` → `std::optional<T>` (1-byte tag + payload)
+- `Except E T` → `[[nodiscard]] std::expected<T, E>` (1-byte tag + payload)
+- Nullary `inductive` → `enum class : std::uint8_t`
+- `structure` → aggregate `struct` (`operator==` defaulted)
+- Payload `inductive` → `std::variant<...>` (1-byte tag + payload)
+- `Array T` / `List T` → `std::vector<T>` (`u32` count + elements)
+
+## 3. Codegen (`styx-codegen`)
+Imports compiled `.olean` and emits **only** C++23:
+- `<name>_contract.hpp`: types + `concept` requiring `std::movable<T>`, split `requires(T&, const T&)`, strict `std::same_as` returns.
+- `<name>_harness.hpp`: self-contained `styx::ByteCursor` (no `FuzzedDataProvider`), `decode_trace`, `execute_trace`, golden wire tests, and AST-driven structural mutation tests.
+
+## 4. Transactional 5-Function C ABI (`styx_ffi_bridge.c`)
+```c
+typedef enum { STYX_OK = 0, STYX_ERR_HANDLE = -1, STYX_ERR_DECODE = -2,
+               STYX_ERR_BUF_TOO_SMALL = -3, STYX_ERR_INTERNAL = -4 } styx_status;
+void    styx_oracle_runtime_init(void);
+int32_t styx_oracle_init(const uint8_t* cfg, size_t len, uint64_t* out_handle);
+int32_t styx_oracle_step(uint64_t h, const uint8_t* op, size_t len, uint8_t* out, size_t* out_len);
+int32_t styx_oracle_observe(uint64_t h, uint8_t* out, size_t* out_len);
+void    styx_oracle_free(uint64_t h);
+```
+- Init sequence: `lean_initialize_runtime_module()` → `initialize_<Entry>(1, lean_io_mk_world())` → `lean_io_mark_end_initialization()`.
+- Transactional `step`: serialize response and verify `encoded.size <= *out_len` **before** mutating the free-list handle table.
+- Single-threaded per process (multi-core via `-jobs=N`), mutex guard at ABI boundary.
+
+## 5. Four Gates & 4-Phase Shrinker
+1. **Spec Proof + Audit:** `lake build` + `Lean.collectAxioms` (ban `sorryAx`, `partial`, `unsafe`).
+2. **Contract Compile:** `clang++ -std=c++23 -Wall -Wextra -Werror`.
+3. **Safe-Subset Lint:** `clang-tidy` (no raw owning pointers, C-style casts, narrowing).
+4. **Diff Fuzz + Sanitizers:** PRNG (default) or `libFuzzer` with `-fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer`, `UBSAN_OPTIONS=halt_on_error=1:exitcode=78`, `ASAN_OPTIONS=detect_leaks=0:exitcode=77`.
+- **Shrinker (in-process or `--replay-trace` on exit 77/78):** (1) truncate at `divergence_step` → (2) binary-search `Config` → (3) `ddmin` over `ops` → (4) shrink `Op` payloads.

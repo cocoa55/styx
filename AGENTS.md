@@ -1,0 +1,14 @@
+# styx — Agent Rules
+
+## Hard Constraints (Irreducible)
+- **Zero Lean in production C++23.** Lean 4 exists only at build/test time.
+- **Never weaken a spec or test to pass.** No `sorry`, `partial`, or `unsafe` in specs.
+- **Prefer code, types, lints, and tests over prose.** Do not add docs that restate code or rules that a linter/test can enforce.
+- **Scope:** Single-threaded deterministic correctness only (no lock-free data races or latency guarantees).
+
+## Milestones (Pick Next Unchecked)
+- [ ] **M0:** Lean 4 -> C shared lib (`lcg_ffi_bridge.c`) called from C++23 `main.cpp`.
+- [ ] **M1:** `StateMachineSpec` + `deriving WireCodec` + `Lean.collectAxioms` audit + `RingBuffer.lean` spec.
+- [ ] **M2:** `styx-codegen` emitting `<name>_contract.hpp` + `<name>_harness.hpp` + golden wire-conformance & AST mutation tests.
+- [ ] **M3:** `styx check` CLI (PRNG + `libFuzzer` backends, ASan/UBSan `-fno-sanitize-recover=all`, 4-phase out-of-process shrinker).
+- [ ] **M4:** Flagship `OrderBook` spec + C++23 implementation.
