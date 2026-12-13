@@ -41,6 +41,7 @@ RUN grep -qx "leanprover/lean4:v${LEAN_VERSION}" lean-toolchain \
       || { echo "Dockerfile LEAN_VERSION != lean-toolchain" >&2; exit 1; }
 RUN cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \
     && cmake --build build \
+    && clang-tidy-18 -p build cpp/*.cpp \
     && ctest --test-dir build --output-on-failure \
     && cmake -S . -B build-asan -G Ninja -DCMAKE_BUILD_TYPE=Debug -DSTYX_SANITIZE=ON \
     && cmake --build build-asan \
