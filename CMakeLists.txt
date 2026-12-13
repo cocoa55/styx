@@ -21,7 +21,8 @@ set(LEAN_LIBDIR ${LEAN_PREFIX}/lib/lean)
 find_library(LEAN_SHARED leanshared PATHS ${LEAN_LIBDIR} NO_DEFAULT_PATH REQUIRED)
 
 file(GLOB_RECURSE STYX_LEAN_SRCS CONFIGURE_DEPENDS
-  ${PROJECT_SOURCE_DIR}/Styx/*.lean ${PROJECT_SOURCE_DIR}/StyxTest/*.lean)
+  ${PROJECT_SOURCE_DIR}/Styx/*.lean ${PROJECT_SOURCE_DIR}/StyxTest/*.lean
+  ${PROJECT_SOURCE_DIR}/StyxCodegen/*.lean ${PROJECT_SOURCE_DIR}/StyxCodegen/*.hpp)
 set(STYX_IR_DIR ${PROJECT_SOURCE_DIR}/.lake/build/ir)
 set(STYX_IR_C
   ${STYX_IR_DIR}/Styx.c
@@ -29,13 +30,18 @@ set(STYX_IR_C
   ${STYX_IR_DIR}/Styx/WireCodec.c
   ${STYX_IR_DIR}/Styx/Spec.c
   ${STYX_IR_DIR}/Styx/RingBuffer.c)
+set(STYX_GEN_DIR ${CMAKE_BINARY_DIR}/gen)
+set(STYX_GEN_HPP
+  ${STYX_GEN_DIR}/ring_buffer_contract.hpp
+  ${STYX_GEN_DIR}/ring_buffer_harness.hpp)
 add_custom_command(
-  OUTPUT ${STYX_IR_C}
+  OUTPUT ${STYX_IR_C} ${STYX_GEN_HPP}
   COMMAND ${LAKE} build
+  COMMAND ${LAKE} exe styx-codegen Styx.RingBuffer.spec ${STYX_GEN_DIR}
   WORKING_DIRECTORY ${PROJECT_SOURCE_DIR}
   DEPENDS ${PROJECT_SOURCE_DIR}/Styx.lean ${STYX_LEAN_SRCS}
           ${PROJECT_SOURCE_DIR}/lakefile.toml ${PROJECT_SOURCE_DIR}/lean-toolchain
-  COMMENT "lake build (proofs + C emission)"
+  COMMENT "lake build (proofs + C emission) and styx-codegen"
   VERBATIM)
 
 add_library(styx_hardening INTERFACE)
@@ -102,6 +108,21 @@ add_test(NAME m0_differential COMMAND styx_m0)
 add_test(NAME m0_mutant_is_caught COMMAND styx_m0_mutant)
 set_tests_properties(m0_mutant_is_caught PROPERTIES
   PASS_REGULAR_EXPRESSION "styx m0: [1-9][0-9]* mismatch"
+  FAIL_REGULAR_EXPRESSION "AddressSanitizer|UndefinedBehaviorSanitizer")
+
+foreach(variant IN ITEMS ring_buffer_test ring_buffer_mutant)
+  add_executable(styx_${variant} cpp/ring_buffer_test.cpp ${STYX_GEN_HPP})
+  target_include_directories(styx_${variant} PRIVATE cpp ${STYX_GEN_DIR})
+  target_compile_options(styx_${variant} PRIVATE -stdlib=libc++ -Wconversion -Wsign-conversion)
+  target_link_options(styx_${variant} PRIVATE -stdlib=libc++)
+  target_link_libraries(styx_${variant} PRIVATE styx_hardening)
+endforeach()
+target_compile_definitions(styx_ring_buffer_mutant PRIVATE STYX_M2_MUTANT)
+
+add_test(NAME m2_ring_buffer_conformance COMMAND styx_ring_buffer_test)
+add_test(NAME m2_mutant_is_caught COMMAND styx_ring_buffer_mutant)
+set_tests_properties(m2_mutant_is_caught PROPERTIES
+  PASS_REGULAR_EXPRESSION "styx m2: [1-9][0-9]* mismatch"
   FAIL_REGULAR_EXPRESSION "AddressSanitizer|UndefinedBehaviorSanitizer")
 
 include(GNUInstallDirs)

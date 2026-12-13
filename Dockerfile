@@ -10,6 +10,7 @@ ARG LEAN_SHA256=2b7ab1ed8b92d2e6abfaf41344823b510064dbc9c0260cac73eb496ab2dea6eb
 RUN apt-get update && apt-get install -y --no-install-recommends \
       ca-certificates curl git zstd cmake ninja-build \
       clang-18 clang-tidy-18 lld-18 llvm-18 libclang-rt-18-dev \
+      libc++-18-dev libc++abi-18-dev \
     && rm -rf /var/lib/apt/lists/*
 
 RUN curl --proto '=https' --tlsv1.2 -fsSL -o /tmp/lean.tar.zst \

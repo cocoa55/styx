@@ -42,6 +42,11 @@ theorem decodeBytes_encodeBytes {α : Type} [WireCodec α] (x : α) :
     decodeBytes (encodeBytes x) = .ok x := by
   simp [decodeBytes, encodeBytes, decodeAll_encode]
 
+def reencode (α : Type) [WireCodec α] (bs : List UInt8) : Option (List UInt8) :=
+  match decodeAll (α := α) bs with
+  | .ok x => some (encode x)
+  | .error _ => none
+
 def encodeLE : Nat → Nat → List UInt8
   | 0, _ => []
   | k + 1, n => UInt8.ofNat (n % 256) :: encodeLE k (n / 256)

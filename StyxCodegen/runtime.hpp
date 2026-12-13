@@ -1,0 +1,237 @@
+#ifndef STYX_HARNESS_RUNTIME_HPP
+#define STYX_HARNESS_RUNTIME_HPP
+
+#include <concepts>
+#include <cstddef>
+#include <cstdint>
+#include <cstdio>
+#include <expected>
+#include <limits>
+#include <optional>
+#include <span>
+#include <string_view>
+#include <type_traits>
+#include <utility>
+#include <variant>
+#include <vector>
+
+namespace styx {
+
+class ByteCursor {
+ public:
+  explicit ByteCursor(std::span<const std::uint8_t> bytes) noexcept : bytes_(bytes) {}
+
+  [[nodiscard]] std::optional<std::uint8_t> read_u8() noexcept {
+    if (pos_ >= bytes_.size()) return std::nullopt;
+    return bytes_[pos_++];
+  }
+
+  [[nodiscard]] bool at_end() const noexcept { return pos_ == bytes_.size(); }
+
+ private:
+  std::span<const std::uint8_t> bytes_;
+  std::size_t pos_ = 0;
+};
+
+template <class T>
+struct Codec;
+
+template <class T>
+  requires(std::integral<T> && !std::same_as<T, bool>)
+struct Codec<T> {
+  using U = std::make_unsigned_t<T>;
+
+  static void encode(std::vector<std::uint8_t>& out, T value) {
+    const auto bits = static_cast<U>(value);
+    for (std::size_t i = 0; i < sizeof(T); ++i) {
+      out.push_back(static_cast<std::uint8_t>(bits >> (8U * i)));
+    }
+  }
+
+  static std::optional<T> decode(ByteCursor& in) {
+    U bits = 0;
+    for (std::size_t i = 0; i < sizeof(T); ++i) {
+      const auto byte = in.read_u8();
+      if (!byte) return std::nullopt;
+      bits = static_cast<U>(bits | static_cast<U>(static_cast<U>(*byte) << (8U * i)));
+    }
+    return static_cast<T>(bits);
+  }
+};
+
+template <>
+struct Codec<bool> {
+  static void encode(std::vector<std::uint8_t>& out, bool value) {
+    out.push_back(value ? std::uint8_t{1} : std::uint8_t{0});
+  }
+
+  static std::optional<bool> decode(ByteCursor& in) {
+    const auto byte = in.read_u8();
+    if (!byte || *byte > 1U) return std::nullopt;
+    return *byte == 1U;
+  }
+};
+
+template <>
+struct Codec<std::monostate> {
+  static void encode(std::vector<std::uint8_t>& out, std::monostate value) {
+    static_cast<void>(out);
+    static_cast<void>(value);
+  }
+
+  static std::optional<std::monostate> decode(ByteCursor& in) {
+    static_cast<void>(in);
+    return std::monostate{};
+  }
+};
+
+template <class T>
+struct Codec<std::optional<T>> {
+  static void encode(std::vector<std::uint8_t>& out, const std::optional<T>& value) {
+    if (!value) {
+      out.push_back(0);
+      return;
+    }
+    out.push_back(1);
+    Codec<T>::encode(out, *value);
+  }
+
+  static std::optional<std::optional<T>> decode(ByteCursor& in) {
+    const auto tag = in.read_u8();
+    if (!tag) return std::nullopt;
+    if (*tag == 0U) return std::optional<T>{};
+    if (*tag != 1U) return std::nullopt;
+    auto inner = Codec<T>::decode(in);
+    if (!inner) return std::nullopt;
+    return std::optional<T>{std::move(*inner)};
+  }
+};
+
+template <class T, class E>
+struct Codec<std::expected<T, E>> {
+  static void encode(std::vector<std::uint8_t>& out, const std::expected<T, E>& value) {
+    if (value) {
+      out.push_back(0);
+      Codec<T>::encode(out, *value);
+    } else {
+      out.push_back(1);
+      Codec<E>::encode(out, value.error());
+    }
+  }
+
+  static std::optional<std::expected<T, E>> decode(ByteCursor& in) {
+    const auto tag = in.read_u8();
+    if (!tag || *tag > 1U) return std::nullopt;
+    if (*tag == 0U) {
+      auto ok = Codec<T>::decode(in);
+      if (!ok) return std::nullopt;
+      return std::expected<T, E>{std::move(*ok)};
+    }
+    auto err = Codec<E>::decode(in);
+    if (!err) return std::nullopt;
+    return std::expected<T, E>{std::unexpect, std::move(*err)};
+  }
+};
+
+template <class E>
+struct Codec<std::expected<void, E>> {
+  static void encode(std::vector<std::uint8_t>& out, const std::expected<void, E>& value) {
+    if (value) {
+      out.push_back(0);
+    } else {
+      out.push_back(1);
+      Codec<E>::encode(out, value.error());
+    }
+  }
+
+  static std::optional<std::expected<void, E>> decode(ByteCursor& in) {
+    const auto tag = in.read_u8();
+    if (!tag || *tag > 1U) return std::nullopt;
+    if (*tag == 0U) return std::expected<void, E>{};
+    auto err = Codec<E>::decode(in);
+    if (!err) return std::nullopt;
+    return std::expected<void, E>{std::unexpect, std::move(*err)};
+  }
+};
+
+template <class... Ts>
+struct Codec<std::variant<Ts...>> {
+  using V = std::variant<Ts...>;
+  static_assert(sizeof...(Ts) <= 256U);
+
+  static void encode(std::vector<std::uint8_t>& out, const V& value) {
+    out.push_back(static_cast<std::uint8_t>(value.index()));
+    std::visit([&out](const auto& alt) { Codec<std::decay_t<decltype(alt)>>::encode(out, alt); }, value);
+  }
+
+  static std::optional<V> decode(ByteCursor& in) {
+    const auto tag = in.read_u8();
+    if (!tag || *tag >= sizeof...(Ts)) return std::nullopt;
+    return decode_at(*tag, in, std::index_sequence_for<Ts...>{});
+  }
+
+ private:
+  template <std::size_t I>
+  static std::optional<V> decode_alt(ByteCursor& in) {
+    auto alt = Codec<std::variant_alternative_t<I, V>>::decode(in);
+    if (!alt) return std::nullopt;
+    return V{std::in_place_index<I>, std::move(*alt)};
+  }
+
+  template <std::size_t... I>
+  static std::optional<V> decode_at(std::size_t tag, ByteCursor& in, std::index_sequence<I...>) {
+    std::optional<V> result;
+    static_cast<void>(((tag == I ? (result = decode_alt<I>(in), true) : false) || ...));
+    return result;
+  }
+};
+
+template <class T>
+[[nodiscard]] std::vector<std::uint8_t> encode_bytes(const T& value) {
+  std::vector<std::uint8_t> out;
+  Codec<T>::encode(out, value);
+  return out;
+}
+
+template <class T>
+[[nodiscard]] std::optional<T> decode_all(std::span<const std::uint8_t> bytes) {
+  ByteCursor in(bytes);
+  auto value = Codec<T>::decode(in);
+  if (!value || !in.at_end()) return std::nullopt;
+  return value;
+}
+
+inline void report(std::string_view kind, std::string_view label) {
+  std::fprintf(stderr, "styx %.*s FAILED: %.*s\n", static_cast<int>(kind.size()), kind.data(),
+               static_cast<int>(label.size()), label.data());
+}
+
+template <class T>
+[[nodiscard]] int check_golden(std::string_view label, const T& value,
+                               const std::vector<std::uint8_t>& bytes) {
+  const bool ok = encode_bytes(value) == bytes && decode_all<T>(bytes) == value;
+  if (!ok) report("golden", label);
+  return ok ? 0 : 1;
+}
+
+template <class T>
+[[nodiscard]] int check_mutant(std::string_view label, const std::vector<std::uint8_t>& bytes,
+                               bool accepted, const std::vector<std::uint8_t>& reencoded) {
+  const auto decoded = decode_all<T>(bytes);
+  const bool ok = accepted ? decoded && encode_bytes(*decoded) == reencoded : !decoded;
+  if (!ok) report("mutant", label);
+  return ok ? 0 : 1;
+}
+
+template <class F>
+[[nodiscard]] int check_trace(std::string_view label, const std::vector<std::uint8_t>& trace,
+                              const std::vector<std::uint8_t>& transcript, F run) {
+  const auto got = run(std::span<const std::uint8_t>(trace));
+  const bool ok = got && *got == transcript;
+  if (!ok) report("trace", label);
+  return ok ? 0 : 1;
+}
+
+}
+
+#endif

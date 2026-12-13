@@ -17,4 +17,27 @@ structure StateMachineSpec (Config State Op Response Observable InitErr : Type)
   inv_step  : ∀ s op, Invariant s → Invariant (step s op).1
   init_ok   : ∃ c s, init c = .ok s
 
+namespace StateMachineSpec
+
+variable {Config State Op Response Observable InitErr : Type}
+  [WireCodec Config] [WireCodec Op] [WireCodec Response] [WireCodec Observable] [WireCodec InitErr]
+
+def encodeTrace (c : Config) (ops : List Op) : List UInt8 :=
+  WireCodec.encode c ++ ops.flatMap WireCodec.encode
+
+def runSteps (spec : StateMachineSpec Config State Op Response Observable InitErr) :
+    State → List Op → List UInt8
+  | _, [] => []
+  | s, op :: rest =>
+    let (s', r) := spec.step s op
+    WireCodec.encode r ++ WireCodec.encode (spec.observe s') ++ spec.runSteps s' rest
+
+def transcript (spec : StateMachineSpec Config State Op Response Observable InitErr)
+    (c : Config) (ops : List Op) : List UInt8 :=
+  match spec.init c with
+  | .error e => 1 :: WireCodec.encode e
+  | .ok s => 0 :: (WireCodec.encode (spec.observe s) ++ spec.runSteps s ops)
+
+end StateMachineSpec
+
 end Styx

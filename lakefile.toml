@@ -12,3 +12,12 @@ name = "Styx"
 [[lean_lib]]
 name = "StyxTest"
 globs = ["StyxTest.+"]
+
+[[lean_lib]]
+name = "StyxCodegen"
+globs = ["StyxCodegen.+"]
+
+[[lean_exe]]
+name = "styx-codegen"
+root = "StyxCodegen.Main"
+supportInterpreter = true
