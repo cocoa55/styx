@@ -456,19 +456,40 @@ unsafe def generate (specName : Name) (outDir : System.FilePath) : MetaM Unit :=
   IO.FS.writeFile (outDir / s!"{file}_contract.hpp") contract
   IO.FS.writeFile (outDir / s!"{file}_harness.hpp") harness
 
+unsafe def explain (specName : Name) (trace impl : List UInt8) : MetaM String := do
+  let e ← mkAppM `Styx.Explain.explain #[mkConst specName, toExpr trace, toExpr impl]
+  let out ← evalExpr String (mkConst ``String) e
+  return out.replace s!"{specName.getPrefix}." ""
+
 end StyxCodegen
 
-unsafe def main (args : List String) : IO UInt32 := do
-  let [spec, out] := args
-    | IO.eprintln "usage: styx-codegen <spec-decl> <out-dir>"; return 2
+unsafe def runMeta {α : Type} (x : MetaM α) : IO (Except String α) := do
   initSearchPath (← findSysroot)
   enableInitializersExecution
-  let specName := spec.toName
   let env ← importModules #[{ module := `Styx }] {} (loadExts := true)
   let opts : Options := maxRecDepth.set {} 65536
   let ctx : Core.Context :=
     { fileName := "<styx-codegen>", fileMap := default, maxHeartbeats := 0, maxRecDepth := 65536, options := opts }
-  let res ← (StyxCodegen.generate specName out |>.run' {} {}).toIO ctx { env } |>.toBaseIO
+  match ← (x.run' {} {}).toIO ctx { env } |>.toBaseIO with
+  | .ok (a, _) => return .ok a
+  | .error e => return .error (toString e)
+
+def readBytes (path : String) : IO (List UInt8) := do
+  if ← System.FilePath.pathExists path then return (← IO.FS.readBinFile path).data.toList
+  return []
+
+unsafe def main (args : List String) : IO UInt32 := do
+  let res ← match args with
+    | ["--explain", spec, trace] => runMeta do
+        let s ← StyxCodegen.explain spec.toName (← readBytes trace) []
+        IO.print s
+    | ["--explain", spec, trace, impl] => runMeta do
+        let s ← StyxCodegen.explain spec.toName (← readBytes trace) (← readBytes impl)
+        IO.print s
+    | [spec, out] => runMeta (StyxCodegen.generate spec.toName out)
+    | _ =>
+      IO.eprintln "usage: styx-codegen <spec-decl> <out-dir> | --explain <spec-decl> <trace> [impl-transcript]"
+      return 2
   match res with
   | .ok _ => return 0
   | .error e => IO.eprintln s!"styx-codegen: {e}"; return 1
