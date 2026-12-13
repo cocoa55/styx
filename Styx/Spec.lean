@@ -2,8 +2,6 @@ import Styx.WireCodec
 
 namespace Styx
 
-/-- Strongly-typed state-machine specification for Styx.
-    Requires non-vacuous initialization (`init_ok`) and invariant preservation (`inv_init`, `inv_step`). -/
 structure StateMachineSpec (Config State Op Response Observable InitErr : Type)
     [WireCodec Config] [WireCodec Op] [WireCodec Response]
     [WireCodec Observable] [WireCodec InitErr] where

@@ -9,13 +9,13 @@ inductive RingBufferError where
 
 instance : WireCodec RingBufferError where
   encode
-    | .full  => ByteArray.mk #[1]
-    | .empty => ByteArray.mk #[2]
+    | .full  => ByteArray.mk #[0]
+    | .empty => ByteArray.mk #[1]
   decode buf pos := do
     let (tag, next) ← WireCodec.decode (α := UInt8) buf pos
     match tag with
-    | 1 => .ok (.full, next)
-    | 2 => .ok (.empty, next)
+    | 0 => .ok (.full, next)
+    | 1 => .ok (.empty, next)
     | _ => .error s!"invalid RingBufferError tag: {tag}"
 
 inductive InitError where
@@ -24,11 +24,11 @@ inductive InitError where
 
 instance : WireCodec InitError where
   encode
-    | .zeroCapacity => ByteArray.mk #[1]
+    | .zeroCapacity => ByteArray.mk #[0]
   decode buf pos := do
     let (tag, next) ← WireCodec.decode (α := UInt8) buf pos
     match tag with
-    | 1 => .ok (.zeroCapacity, next)
+    | 0 => .ok (.zeroCapacity, next)
     | _ => .error s!"invalid InitError tag: {tag}"
 
 structure Config where
@@ -80,7 +80,7 @@ structure State where
   deriving Repr, BEq
 
 def init (c : Config) : Except InitError State :=
-  if c.capacity == 0 then
+  if c.capacity = 0 then
     .error .zeroCapacity
   else
     .ok { capacity := c.capacity.toNat, items := [] }
@@ -103,45 +103,46 @@ def observe (s : State) : Observable :=
   { size := s.items.length.toUInt64, capacity := s.capacity.toUInt64 }
 
 def Invariant (s : State) : Prop :=
-  0 < s.capacity ∧ s.items.length ≤ s.capacity
+  0 < s.capacity ∧ s.capacity < UInt64.size ∧ s.items.length ≤ s.capacity
 
 theorem inv_init (c : Config) (s : State) (h : init c = .ok s) : Invariant s := by
   unfold init at h
   split at h
   · cases h
   · rename_i hne
-    injection h with hs
-    subst hs
-    refine ⟨?_, by simp⟩
-    have hnz : c.capacity.toNat ≠ 0 := by
-      intro hz
-      apply hne
-      simp [UInt64.toNat_eq_iff_eq] at hz
-      exact beq_iff_eq.mpr hz
+    cases h
+    have hlt := c.capacity.toNat_lt_size
+    have hpos : c.capacity.toNat ≠ 0 := fun hz => hne (UInt64.toNat_inj.mp (by simpa using hz))
+    simp only [Invariant, List.length_nil]
     omega
 
 theorem inv_step (s : State) (op : Op) (h : Invariant s) : Invariant (step s op).1 := by
-  obtain ⟨hpos, hlen⟩ := h
+  obtain ⟨hpos, hbound, hlen⟩ := h
   cases op with
   | push v =>
-    unfold step
+    simp only [step]
     split
-    · rename_i hlt
-      exact ⟨hpos, by simp; omega⟩
-    · exact ⟨hpos, hlen⟩
+    · exact ⟨hpos, hbound, by simp; omega⟩
+    · exact ⟨hpos, hbound, hlen⟩
   | pop =>
-    unfold step
-    cases hitems : s.items with
-    | nil => exact ⟨hpos, hlen⟩
-    | cons x xs =>
-      rw [hitems] at hlen
-      simp at hlen
-      exact ⟨hpos, by omega⟩
+    simp only [step]
+    split
+    · exact ⟨hpos, hbound, hlen⟩
+    · rename_i x xs heq
+      rw [heq] at hlen
+      exact ⟨hpos, hbound, by simp at hlen ⊢; omega⟩
   | clear =>
-    exact ⟨hpos, by simp⟩
+    exact ⟨hpos, hbound, by simp [step]⟩
 
 theorem init_ok : ∃ c s, init c = .ok s :=
-  ⟨{ capacity := 1 }, { capacity := 1, items := [] }, by decide⟩
+  ⟨{ capacity := 1 }, { capacity := 1, items := [] }, rfl⟩
+
+theorem observe_faithful (s : State) (h : Invariant s) :
+    (observe s).size.toNat = s.items.length ∧ (observe s).capacity.toNat = s.capacity := by
+  obtain ⟨_, hbound, hlen⟩ := h
+  have hsize : UInt64.size = 2 ^ 64 := rfl
+  simp only [observe, Nat.toUInt64_eq]
+  constructor <;> apply Nat.mod_eq_of_lt <;> omega
 
 def spec : StateMachineSpec Config State Op (Except RingBufferError Int64) Observable InitError where
   init      := init
