@@ -1,6 +1,6 @@
 # styx — Agent Rules
 
-Read `VISION.md` first: who styx is for, success metrics, and roadmap.
+See `VISION.md` for goals and roadmap; pick from it once all milestones are checked.
 
 ## Hard Constraints (Irreducible)
 - **Zero Lean in production C++23.** Lean 4 exists only at build/test time.
@@ -8,7 +8,7 @@ Read `VISION.md` first: who styx is for, success metrics, and roadmap.
 - **Prefer code, types, lints, and tests over prose.** Do not add docs that restate code or rules that a linter/test can enforce.
 - **Scope:** Single-threaded deterministic correctness only (no lock-free data races or latency guarantees).
 
-## Milestones (Pick Next Unchecked; when all are checked, pick the next item in `VISION.md`'s roadmap)
+## Milestones (Pick Next Unchecked)
 - [x] **M0:** Lean 4 -> C shared lib (`styx_ffi_bridge.c`) called from C++23 `main.cpp`.
 - [x] **M1:** `StateMachineSpec` + `deriving WireCodec` + `Lean.collectAxioms` audit + `RingBuffer.lean` spec.
 - [x] **M2:** `styx-codegen` emitting `<name>_contract.hpp` + `<name>_harness.hpp` + golden wire-conformance & AST mutation tests.
