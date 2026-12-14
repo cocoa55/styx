@@ -69,5 +69,8 @@ jobs:
           TAG: ${{ github.ref_name }}
           IMAGE: ghcr.io/${{ github.repository }}
         run: |
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            exit 0
+          fi
           gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes \
             --notes "Container image: \`docker pull ${IMAGE}:${TAG}\`"
