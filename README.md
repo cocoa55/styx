@@ -49,10 +49,22 @@ In a 3-tier blind-versus-`styx` benchmark on `MatchingV2` (18 clean trials acros
 
 ## Quick start
 
-Build and run the full test suite in Docker:
+Run `styx check` from the released container image on the bundled example:
 
 ```sh
-	docker build --progress=plain -t styx:ci .
+docker run --rm ghcr.io/cocoa55/styx:latest check Tally.spec \
+  --spec-root /home/styx/src/examples/tally --impl /home/styx/src/examples/tally/tally.hpp --type example::Tally \
+  --work /tmp/styx
+```
+
+To check your own code, mount it with `-v "$PWD:/work:ro"` and pass `--spec-root /work/<dir>` and `--impl /work/<header>`. Keep `--work` on a writable path such as `/tmp/styx`.
+
+Build and run the full test suite in Docker. The `asan` target runs the same tests with the tools built under AddressSanitizer and UndefinedBehaviorSanitizer:
+
+```sh
+docker build --target runtime -t styx:ci .
+docker build --target asan .
+docker build --target cli -t styx:cli .
 ```
 
 Check an in-tree spec, an out-of-tree spec, or a wrapper linked against prebuilt C code:
@@ -72,6 +84,7 @@ Check an in-tree spec, an out-of-tree spec, or a wrapper linked against prebuilt
 - `examples/tally/` holds a minimal out-of-tree specification, C++23 implementation, and C link example.
 - `SPEC.md` defines the wire format, type table, C ABI, and verification gates.
 - `VISION.md` states the target audience, 3-month goals, and roadmap.
+- `SECURITY.md` explains how to report a vulnerability.
 - `AGENTS.md` lists project constraints and completed milestones (`M0` through `M6`).
 
 ## Scope
