@@ -31,7 +31,24 @@ jobs:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
-      - name: Build, test, and push the styx CLI image
+      - name: Run the sanitizer test suite
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc
+        with:
+          context: .
+          target: asan
+      - name: Build and test the styx CLI image
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc
+        with:
+          context: .
+          target: cli
+          load: true
+          tags: styx:release
+      - name: Check the example spec with the CLI image
+        run: |
+          docker run --rm --cap-drop=ALL --security-opt no-new-privileges styx:release \
+            check Tally.spec --spec-root /home/styx/src/examples/tally \
+            --impl /home/styx/src/examples/tally/tally.hpp --type example::Tally --runs 500 --fuzz-runs 5000 --work /tmp/styx
+      - name: Push the styx CLI image
         id: push
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc
         with:
@@ -42,19 +59,19 @@ jobs:
           sbom: true
           tags: |
             ${{ env.IMAGE }}:${{ github.ref_name }}
-            ${{ env.IMAGE }}:latest
-      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8
-        with:
-          subject-name: ${{ env.IMAGE }}
-          subject-digest: ${{ steps.push.outputs.digest }}
-          push-to-registry: true
-      - name: Smoke test the pushed image
+            ${{ !contains(github.ref_name, '-') && format('{0}:latest', env.IMAGE) || '' }}
+      - name: Check the example spec with the pushed image
         env:
           DIGEST: ${{ steps.push.outputs.digest }}
         run: |
           docker run --rm --cap-drop=ALL --security-opt no-new-privileges "${IMAGE}@${DIGEST}" \
             check Tally.spec --spec-root /home/styx/src/examples/tally \
             --impl /home/styx/src/examples/tally/tally.hpp --type example::Tally --runs 500 --fuzz-runs 5000 --work /tmp/styx
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8
+        with:
+          subject-name: ${{ env.IMAGE }}
+          subject-digest: ${{ steps.push.outputs.digest }}
+          push-to-registry: true
 
   github-release:
     needs: image
@@ -72,5 +89,9 @@ jobs:
           if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             exit 0
           fi
-          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes \
+          flags=(--verify-tag --generate-notes)
+          if [[ "$TAG" == *-* ]]; then
+            flags+=(--prerelease)
+          fi
+          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" "${flags[@]}" \
             --notes "Container image: \`docker pull ${IMAGE}:${TAG}\`"
