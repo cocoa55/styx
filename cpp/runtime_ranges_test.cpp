@@ -19,7 +19,7 @@ struct styx::Ranges<Word> {
   static bool ok(const Word& w) { return w.len >= 1 && w.len <= 6; }
 };
 
-int main() {
+int main() try {
   using Words = std::vector<Word>;
   const bool fine = styx::Ranges<Words>::ok(Words{Word{1}, Word{6}});
   const bool nested_bad = styx::Ranges<std::vector<Words>>::ok(std::vector<Words>{Words{Word{3}}, Words{Word{0}}});
@@ -30,4 +30,7 @@ int main() {
     return 1;
   }
   return 0;
+} catch (...) {
+  std::fprintf(stderr, "unexpected exception\n");
+  return 1;
 }
