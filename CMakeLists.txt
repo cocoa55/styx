@@ -270,7 +270,12 @@ set(STYX_CHECK_OOT check Tally.spec --spec-root ${PROJECT_SOURCE_DIR}/examples/t
 add_test(NAME m5_out_of_tree_check COMMAND styx ${STYX_CHECK_OOT} --runs 3000 --work ${CMAKE_BINARY_DIR}/m5/oot)
 add_test(NAME m5_out_of_tree_mutant_shrinks COMMAND styx ${STYX_CHECK_OOT} -D TALLY_MUTANT --runs 3000
          --work ${CMAKE_BINARY_DIR}/m5/oot_mutant)
-set_tests_properties(m5_out_of_tree_check PROPERTIES PASS_REGULAR_EXPRESSION "styx gate 4/4 differential fuzz: ok")
+add_library(styx_tally_c STATIC examples/tally/tally_c.c)
+target_compile_options(styx_tally_c PRIVATE -fsanitize=address,undefined -fno-sanitize-recover=all)
+add_test(NAME m5_out_of_tree_link_check COMMAND styx check Tally.spec --spec-root ${PROJECT_SOURCE_DIR}/examples/tally
+         --impl ${PROJECT_SOURCE_DIR}/examples/tally/tally_linked.hpp --type example::LinkedTally
+         --link $<TARGET_FILE:styx_tally_c> --runs 3000 --work ${CMAKE_BINARY_DIR}/m5/oot_link)
+set_tests_properties(m5_out_of_tree_check m5_out_of_tree_link_check PROPERTIES PASS_REGULAR_EXPRESSION "styx gate 4/4 differential fuzz: ok")
 set_tests_properties(m5_out_of_tree_mutant_shrinks PROPERTIES
   PASS_REGULAR_EXPRESSION "styx shrink: exit 1, [0-9]+ ops -> shrunk to [1-2] op\\(s\\).*Op.add")
 set(STYX_CHECK_ALLOC check Styx.Allocator.spec --impl ${PROJECT_SOURCE_DIR}/cpp/allocator.hpp --type styx::allocator::Allocator)
@@ -292,7 +297,7 @@ set_tests_properties(m6_allocator_heap_mutant PROPERTIES
   PASS_REGULAR_EXPRESSION "styx shrink: exit 5, [0-9]+ ops -> shrunk to 1 op\\(s\\)")
 set_tests_properties(m3_check_prng m3_check_prng_mutant_shrinks m3_check_ub_mutant_shrinks m3_check_throw_mutant_explains
   m3_check_libfuzzer m3_check_libfuzzer_mutant_shrinks m4_check_prng m4_check_libfuzzer
-  m4_check_mutant_shrinks m5_check_prng m5_check_libfuzzer m5_check_mutant_shrinks m5_check_hardening_mutant_shrinks m5_out_of_tree_check
+  m4_check_mutant_shrinks m5_check_prng m5_check_libfuzzer m5_check_mutant_shrinks m5_check_hardening_mutant_shrinks m5_out_of_tree_check m5_out_of_tree_link_check
   m5_out_of_tree_mutant_shrinks m6_allocator_hybrid_forbid_allocs m6_allocator_overlap_mutant m6_allocator_invariant_mutant m6_allocator_heap_mutant
   PROPERTIES RUN_SERIAL ON TIMEOUT 600)
 
