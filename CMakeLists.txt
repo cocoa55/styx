@@ -247,6 +247,17 @@ add_test(NAME m3_keep_going_reports_distinct_failures COMMAND styx check Csv.spe
          --work ${CMAKE_BINARY_DIR}/m3/keep_going)
 set_tests_properties(m3_keep_going_reports_distinct_failures PROPERTIES
   PASS_REGULAR_EXPRESSION "styx: 2 distinct minimal failure\\(s\\)")
+add_test(NAME m3_diff_agreeing_impls COMMAND styx check Csv.spec
+         --spec-root ${PROJECT_SOURCE_DIR}/cpp/testdata/spec_input --impl ${PROJECT_SOURCE_DIR}/cpp/testdata/spec_input/csv.hpp
+         --type styx_test::Csv --impl-b ${PROJECT_SOURCE_DIR}/cpp/testdata/spec_input/csv.hpp --type-b styx_test::Csv
+         --runs 2000 --work ${CMAKE_BINARY_DIR}/m3/diff_agree)
+set_tests_properties(m3_diff_agreeing_impls PROPERTIES PASS_REGULAR_EXPRESSION "agree")
+add_test(NAME m3_diff_finds_divergent_impl COMMAND styx check Csv.spec
+         --spec-root ${PROJECT_SOURCE_DIR}/cpp/testdata/spec_input --impl ${PROJECT_SOURCE_DIR}/cpp/testdata/spec_input/csv.hpp
+         --type styx_test::Csv --impl-b ${PROJECT_SOURCE_DIR}/cpp/testdata/spec_input/csv_variant.hpp
+         --type-b styx_test::CsvVariant --runs 2000 --work ${CMAKE_BINARY_DIR}/m3/diff_div)
+set_tests_properties(m3_diff_finds_divergent_impl PROPERTIES
+  PASS_REGULAR_EXPRESSION "B breaks the spec")
 add_test(NAME m1_codegen_recursion_is_summarized COMMAND styx check Recur.spec
          --spec-root ${PROJECT_SOURCE_DIR}/cpp/testdata/spec_recursion --impl ${PROJECT_SOURCE_DIR}/cpp/testdata/spec_recursion/recur.hpp
          --type styx_test::Recur --backend prng --runs 50 --work ${CMAKE_BINARY_DIR}/m1/recur)
