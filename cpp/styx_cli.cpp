@@ -17,6 +17,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 extern "C" char** environ;
@@ -48,6 +49,7 @@ struct Options {
   std::string type_b;
   std::vector<std::string> includes_b;
   std::vector<std::string> links_b;
+  std::vector<std::string> known;
 };
 
 pid_t spawn(const std::vector<std::string>& argv, const std::optional<std::string>& cwd = std::nullopt,
@@ -405,6 +407,48 @@ std::optional<fs::path> first_crash(const fs::path& dir) {
   return std::nullopt;
 }
 
+struct Recorded {
+  int verdict = 0;
+  std::vector<std::pair<std::uint64_t, std::uint64_t>> steps;
+};
+
+std::vector<Recorded> parse_steps(const std::string& bytes) {
+  std::vector<Recorded> out;
+  const auto at = [&](std::size_t pos, std::size_t width) {
+    std::uint64_t v = 0;
+    for (std::size_t b = width; b-- > 0;) v = (v << 8U) | static_cast<std::uint8_t>(bytes[pos + b]);
+    return v;
+  };
+  std::size_t pos = 0;
+  while (pos + 5 <= bytes.size()) {
+    Recorded r;
+    r.verdict = static_cast<std::uint8_t>(bytes[pos]);
+    const std::uint64_t n = at(pos + 1, 4);
+    pos += 5;
+    if (pos + n * 16 > bytes.size()) break;
+    for (std::uint64_t k = 0; k < n; ++k, pos += 16) r.steps.emplace_back(at(pos, 8), at(pos + 8, 8));
+    out.push_back(std::move(r));
+  }
+  return out;
+}
+
+std::optional<std::string> first_difference(const std::vector<std::pair<std::uint64_t, std::uint64_t>>& a,
+                                            const std::vector<std::pair<std::uint64_t, std::uint64_t>>& b) {
+  const std::size_t n = std::max(a.size(), b.size());
+  for (std::size_t i = 0; i < n; ++i) {
+    if (i < a.size() && i < b.size() && a[i].first == b[i].first) continue;
+    return (i < a.size() ? std::to_string(a[i].second) : "end") + "/" + (i < b.size() ? std::to_string(b[i].second) : "end");
+  }
+  return std::nullopt;
+}
+
+std::vector<std::string> known_env(const std::vector<std::string>& known, const std::string& extra) {
+  std::string joined = extra;
+  for (const auto& d : known) joined += (joined.empty() ? "" : ":") + d;
+  if (joined.empty()) return {};
+  return {"STYX_KNOWN=" + joined};
+}
+
 std::string driver_source(const std::string& impl, const std::string& snake, const std::string& type,
                            const std::string& max_ops) {
   return "#include \"" + impl + "\"\n#include \"" + snake + "_harness.hpp\"\n#include \"styx_check.hpp\"\n\n" +
@@ -475,36 +519,124 @@ int run_diff(const Options& o, const fs::path& gen, const std::string& snake, co
 
   const fs::path rec_a = work / "a.rec";
   const fs::path rec_b = work / "b.rec";
-  static_cast<void>(run({da->string(), "--max-ops", o.max_ops, "--diff-record", o.seed, o.runs, rec_a.string()}));
+  static_cast<void>(
+      run({da->string(), "--max-ops", o.max_ops, "--diff-judge", "--diff-record", o.seed, o.runs, rec_a.string()}));
   static_cast<void>(run({db->string(), "--max-ops", o.max_ops, "--diff-record", o.seed, o.runs, rec_b.string()}));
-  const std::string ba = read_text(rec_a);
-  const std::string bb = read_text(rec_b);
+  const auto ra = parse_steps(read_text(rec_a));
+  const auto rb = parse_steps(read_text(rec_b));
   const std::uint64_t runs = std::stoull(o.runs);
-  const std::size_t na = ba.size() / 8;
-  const std::size_t nb = bb.size() / 8;
+  std::vector<std::string> seen_classes;
+  const fs::path key_a = work / "key_a";
+  const fs::path key_b = work / "key_b";
+  for (const auto& dir : o.known) {
+    std::error_code kec;
+    for (const auto& entry : fs::directory_iterator(dir, kec)) {
+      const std::string name = entry.path().filename().string();
+      if (!name.ends_with(".trace") && !name.ends_with(".trace.min")) continue;
+      if (run({da->string(), "--diff-key", entry.path().string(), key_a.string()}) != 0 ||
+          run({db->string(), "--diff-key", entry.path().string(), key_b.string()}) != 0) {
+        continue;
+      }
+      const auto ka = parse_steps(read_text(key_a));
+      const auto kb = parse_steps(read_text(key_b));
+      if (ka.size() != 1 || kb.size() != 1) continue;
+      if (const auto cls = first_difference(ka[0].steps, kb[0].steps)) seen_classes.push_back(*cls);
+    }
+  }
+  const std::size_t known_classes = seen_classes.size();
   std::vector<std::uint64_t> diverging;
-  std::vector<std::string> seen_pairs;
-  for (std::uint64_t i = 0; i < runs && diverging.size() < o.keep_going; ++i) {
-    const bool short_a = i >= na;
-    const bool short_b = i >= nb;
-    if (!short_a && !short_b && std::memcmp(ba.data() + i * 8, bb.data() + i * 8, 8) == 0) continue;
-    std::string pair;
-    pair.append(short_a ? std::string(8, '\xff') : ba.substr(i * 8, 8));
-    pair.append(short_b ? std::string(8, '\xfe') : bb.substr(i * 8, 8));
-    if (std::find(seen_pairs.begin(), seen_pairs.end(), pair) != seen_pairs.end()) continue;
-    seen_pairs.push_back(pair);
-    diverging.push_back(i);
+  std::uint64_t skipped = 0;
+  std::uint64_t shared = 0;
+  std::uint64_t first_shared = 0;
+  int shared_verdict = 0;
+  std::optional<std::uint64_t> stopped;
+  bool stopped_both = false;
+  for (std::uint64_t i = 0; i < runs; ++i) {
+    const bool short_a = i >= ra.size();
+    const bool short_b = i >= rb.size();
+    if (short_a || short_b) {
+      std::printf("styx: the recording of %s stopped at trace %llu, so later traces were not compared\n",
+                  short_a && short_b ? "both implementations" : short_a ? impl_a.filename().c_str() : impl_b.filename().c_str(),
+                  static_cast<unsigned long long>(i));
+      stopped = i;
+      stopped_both = short_a && short_b;
+      break;
+    }
+    const auto cls = first_difference(ra[i].steps, rb[i].steps);
+    if (!cls) {
+      if (ra[i].verdict != 0) {
+        ++shared;
+        if (shared == 1) {
+          first_shared = i;
+          shared_verdict = ra[i].verdict;
+        }
+      }
+      continue;
+    }
+    const auto hit = std::find(seen_classes.begin(), seen_classes.end(), *cls);
+    if (hit != seen_classes.end()) {
+      if (hit < seen_classes.begin() + static_cast<std::ptrdiff_t>(known_classes)) ++skipped;
+    } else if (diverging.size() < o.keep_going) {
+      seen_classes.push_back(*cls);
+      diverging.push_back(i);
+    }
+  }
+  if (skipped > 0) std::printf("styx: %llu traces hit known divergence classes\n", static_cast<unsigned long long>(skipped));
+  if (shared > 0) {
+    const fs::path trace = work / "shared.trace";
+    static_cast<void>(
+        run({da->string(), "--max-ops", o.max_ops, "--diff-dump", o.seed, std::to_string(first_shared), trace.string()}));
+    const fs::path transcript = work / "shared.impl";
+    std::error_code sec;
+    fs::remove(transcript, sec);
+    static_cast<void>(run({da->string(), "--replay-trace", trace.string(), "--impl-transcript", transcript.string()}));
+    std::printf("styx: %llu traces where %s and %s agree with each other but both fail the check (exit %d)%s\n",
+                static_cast<unsigned long long>(shared), impl_a.filename().c_str(), impl_b.filename().c_str(),
+                shared_verdict, shared_verdict == 1 || shared_verdict == 2 ? "; check the spec first" : "");
+    std::fflush(stdout);
+    static_cast<void>(run({STYX_LAKE, "exe", "styx-codegen", "--explain", o.spec, trace.string(), transcript.string()},
+                          lake_dir.string()));
+    std::fflush(stdout);
+  }
+  bool stop_failed = false;
+  if (const auto idx = stopped) {
+    const fs::path trace = work / "stopped.trace";
+    static_cast<void>(
+        run({da->string(), "--max-ops", o.max_ops, "--diff-dump", o.seed, std::to_string(*idx), trace.string()}));
+    const int va = run({da->string(), "--replay-trace", trace.string()});
+    const int vb = run({db->string(), "--replay-trace", trace.string()});
+    if (va == 80 || va == 2 || vb == 80 || vb == 2) {
+      std::printf("styx: the Lean oracle crashed or failed on trace %llu; fix the spec first (replay with %s --replay-trace %s)\n",
+                  static_cast<unsigned long long>(*idx), da->c_str(), trace.c_str());
+      stop_failed = true;
+    } else if (stopped_both) {
+      std::printf("styx: both implementations fail on trace %llu (A exit %d, B exit %d)\n",
+                  static_cast<unsigned long long>(*idx), va, vb);
+      std::fflush(stdout);
+      static_cast<void>(run({da->string(), "--shrink", trace.string()}));
+      std::printf("styx: replay with %s --replay-trace %s.min\n", da->c_str(), trace.c_str());
+      stop_failed = true;
+    } else {
+      diverging.push_back(*idx);
+    }
   }
   if (diverging.empty()) {
-    gate(4, "cross-impl differential", 0);
+    gate(4, "cross-impl differential", stop_failed ? 1 : 0);
+    if (stop_failed) return kGateFailed;
     std::printf("styx: %llu traces, %s and %s agree\n", static_cast<unsigned long long>(runs),
                 impl_a.filename().c_str(), impl_b.filename().c_str());
     return 0;
   }
   gate(4, "cross-impl differential", 1);
   const auto report = [&](std::uint64_t index, const fs::path& trace) {
+    const fs::path raw = trace.string() + ".raw";
     static_cast<void>(
-        run({da->string(), "--max-ops", o.max_ops, "--diff-dump", o.seed, std::to_string(index), trace.string()}));
+        run({da->string(), "--max-ops", o.max_ops, "--diff-dump", o.seed, std::to_string(index), raw.string()}));
+    std::error_code sec;
+    if (run({da->string(), "--diff-shrink", raw.string(), db->string(), trace.string()}) != 0) {
+      fs::copy_file(raw, trace, fs::copy_options::overwrite_existing, sec);
+    }
+    fs::remove(raw, sec);
     const int va = run({da->string(), "--replay-trace", trace.string()});
     const int vb = run({db->string(), "--replay-trace", trace.string()});
     std::printf("styx: %s and %s diverge on trace %llu (A %s the spec, B %s the spec)\n", impl_a.filename().c_str(),
@@ -686,11 +818,14 @@ int check(const Options& o) {
   };
 
   if (o.backend == "prng" || o.backend == "hybrid") {
-    rc = run({driver.string(), "--seed", o.seed, "--runs", o.runs, "--max-ops", o.max_ops, "--artifact", artifact.string()});
+    rc = run({driver.string(), "--seed", o.seed, "--runs", o.runs, "--max-ops", o.max_ops, "--artifact", artifact.string()},
+             std::nullopt, known_env(o.known, {}));
     if ((rc == 77 || rc == 78 || rc == 79 || rc == 80) && fs::exists(artifact)) {
       static_cast<void>(run({driver.string(), "--shrink", artifact.string()}));
     }
-    if (rc == 0 && o.backend == "hybrid" && fs::exists(STYX_FUZZER_RT) && o.fuzz_runs != "0") {
+    if (rc == 0 && o.backend == "hybrid" && !o.known.empty()) {
+      std::printf("styx: --known applies to the PRNG backend; skipping the libFuzzer pass\n");
+    } else if (rc == 0 && o.backend == "hybrid" && fs::exists(STYX_FUZZER_RT) && o.fuzz_runs != "0") {
       rc = run_libfuzzer_pass(o.fuzz_runs);
     }
   } else {
@@ -730,7 +865,7 @@ int check(const Options& o) {
         fs::remove(art_min, ec);
         const int arc = run({driver.string(), "--seed", std::to_string(base + attempt * 1000003U), "--runs", o.runs,
                              "--max-ops", o.max_ops, "--artifact", art.string()},
-                            std::nullopt, {"STYX_KNOWN=" + dir.string()});
+                            std::nullopt, known_env(o.known, dir.string()));
         if (arc == 0) break;
         if ((arc == 77 || arc == 78 || arc == 79 || arc == 80) && fs::exists(art)) {
           static_cast<void>(run({driver.string(), "--shrink", art.string()}));
@@ -750,6 +885,40 @@ int check(const Options& o) {
   return rc;
 }
 
+std::string replace_all(std::string text, std::string_view from, std::string_view to) {
+  for (std::size_t at = text.find(from); at != std::string::npos; at = text.find(from, at + to.size())) {
+    text.replace(at, from.size(), to);
+  }
+  return text;
+}
+
+int scaffold(std::string_view kind, const std::string& name, const fs::path& dir) {
+  const bool ok_name = !name.empty() && std::isupper(static_cast<unsigned char>(name.front())) != 0 &&
+                       std::ranges::all_of(name, [](char c) { return std::isalnum(static_cast<unsigned char>(c)) != 0; });
+  if (!ok_name) {
+    std::fprintf(stderr, "styx new: name must match [A-Z][A-Za-z0-9]*\n");
+    return kUsage;
+  }
+  const std::string snake = snake_name(name + ".spec");
+  const fs::path templates = fs::path(STYX_SOURCE_DIR) / "templates" / std::string(kind);
+  const fs::path lean_out = dir / (name + ".lean");
+  const fs::path hpp_out = dir / (snake + ".hpp");
+  for (const fs::path& p : {lean_out, hpp_out}) {
+    if (fs::exists(p)) {
+      std::fprintf(stderr, "styx new: %s already exists\n", p.c_str());
+      return kUsage;
+    }
+  }
+  fs::create_directories(dir);
+  for (const auto& [src, dst] : {std::pair{templates / "Name.lean", lean_out}, std::pair{templates / "name.hpp", hpp_out}}) {
+    if (!fs::exists(src)) throw std::runtime_error("missing template " + src.string());
+    write_text_if_changed(dst, replace_all(replace_all(read_text(src), "@Name@", name), "@name@", snake));
+  }
+  std::printf("styx new: wrote %s and %s\nnext: styx check %s.spec --spec-root %s --impl %s --type %s_adapter::Adapter\n",
+              lean_out.c_str(), hpp_out.c_str(), name.c_str(), dir.c_str(), hpp_out.c_str(), snake.c_str());
+  return 0;
+}
+
 bool is_u64(const std::string& s) {
   std::uint64_t v = 0;
   const char* end = s.data() + s.size();
@@ -759,11 +928,12 @@ bool is_u64(const std::string& s) {
 
 int usage() {
   std::fprintf(stderr,
-               "usage: styx check <Spec.decl> --impl <header> --type <C++ type> [--backend hybrid|prng|libfuzzer]\n"
+               "usage: styx new parser|machine <Name> [--dir DIR]\n"
+               "       styx check <Spec.decl> --impl <header> --type <C++ type> [--backend hybrid|prng|libfuzzer]\n"
                "                  [--runs N] [--fuzz-runs N] [--seed N] [--max-ops N] [--keep-going N] [--forbid-allocs]\n"
                "                  [--work DIR] [--spec-root DIR] [-D NAME[=VALUE]]... [-I DIR]...\n"
                "                  [--link FILE|FLAG]...\n"
-               "                  [--impl-b HDR [--type-b T] [--include-b DIR]... [--link-b FILE|FLAG]...]\n");
+               "                  [--known DIR]... [--impl-b HDR [--type-b T] [--include-b DIR]... [--link-b FILE|FLAG]...]\n");
   return kUsage;
 }
 
@@ -771,6 +941,11 @@ int usage() {
 
 int main(int argc, char** argv) try {
   const std::vector<std::string_view> args(argv + 1, argv + argc);
+  if (args.size() >= 3 && args[0] == "new" && (args[1] == "parser" || args[1] == "machine")) {
+    if (args.size() == 3) return scaffold(args[1], std::string(args[2]), fs::path("."));
+    if (args.size() == 5 && args[3] == "--dir") return scaffold(args[1], std::string(args[2]), fs::path(args[4]));
+    return usage();
+  }
   if (args.size() < 2 || args[0] != "check") return usage();
   Options o;
   o.spec = std::string(args[1]);
@@ -817,11 +992,23 @@ int main(int argc, char** argv) try {
       o.includes_b.push_back(v);
     } else if (a == "--link-b") {
       o.links_b.push_back(v);
+    } else if (a == "--known") {
+      o.known.push_back(fs::absolute(v).string());
     } else {
       return usage();
     }
   }
   if (o.impl.empty() || o.type.empty() || !valid_spec_name(o.spec)) return usage();
+  if (!o.known.empty() && o.backend == "libfuzzer") {
+    std::fprintf(stderr, "styx: --known needs the prng or hybrid backend\n");
+    return kUsage;
+  }
+  for (const auto& d : o.known) {
+    if (!fs::is_directory(d)) {
+      std::fprintf(stderr, "styx: --known directory %s not found\n", d.c_str());
+      return kUsage;
+    }
+  }
   for (const std::string& n : {o.runs, o.fuzz_runs, o.seed, o.max_ops}) {
     if (!is_u64(n)) return usage();
   }

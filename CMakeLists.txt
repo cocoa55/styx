@@ -28,7 +28,7 @@ set(STYX_IR_DIR ${PROJECT_SOURCE_DIR}/.lake/build/ir)
 set(STYX_SPECS Styx.RingBuffer Styx.OrderBook Styx.Allocator Styx.Inbox Styx.Upstream.SpscQueue Styx.Upstream.LruCache)
 set(STYX_GEN_DIR ${CMAKE_BINARY_DIR}/gen)
 set(STYX_IR_C)
-foreach(mod IN ITEMS Styx Styx.Oracle Styx.Explain Styx.Ffi Styx.Lcg Styx.WireCodec Styx.Spec Styx.Stream ${STYX_SPECS})
+foreach(mod IN ITEMS Styx Styx.Oracle Styx.Explain Styx.Ffi Styx.Lcg Styx.WireCodec Styx.Spec Styx.Stream Styx.Parser ${STYX_SPECS})
   string(REPLACE "." "/" path ${mod})
   list(APPEND STYX_IR_C ${STYX_IR_DIR}/${path}.c)
 endforeach()
@@ -219,7 +219,7 @@ add_test(NAME cli_rejects_out_of_range_runs COMMAND styx check Styx.RingBuffer.s
          --runs 18446744073709551616)
 add_test(NAME cli_rejects_signed_seed COMMAND styx check Styx.RingBuffer.spec --impl x.hpp --type T --seed -1)
 set_tests_properties(cli_rejects_out_of_range_runs cli_rejects_signed_seed PROPERTIES
-  PASS_REGULAR_EXPRESSION "usage: styx check")
+  PASS_REGULAR_EXPRESSION "styx check <Spec.decl>")
 add_test(NAME m3_check_prng COMMAND styx ${STYX_CHECK_RB} --runs 3000 --work ${CMAKE_BINARY_DIR}/m3/prng)
 add_test(NAME m3_check_prng_mutant_shrinks COMMAND styx ${STYX_CHECK_RB} -D STYX_M2_MUTANT
          --runs 3000 --work ${CMAKE_BINARY_DIR}/m3/mutant)
@@ -251,7 +251,13 @@ add_test(NAME m3_keep_going_reports_distinct_failures COMMAND styx check Csv.spe
          --type styx_test::Csv -D CSV_DROP_LAST_MUTANT -D CSV_SEVEN_MUTANT --backend prng --runs 2000 --keep-going 2
          --work ${CMAKE_BINARY_DIR}/m3/keep_going)
 set_tests_properties(m3_keep_going_reports_distinct_failures PROPERTIES
-  PASS_REGULAR_EXPRESSION "styx: 2 distinct minimal failure\\(s\\)")
+  PASS_REGULAR_EXPRESSION "styx: 2 distinct minimal failure\\(s\\)" FIXTURES_SETUP spec_known)
+add_test(NAME m3_known_skips_failures COMMAND styx check Csv.spec
+         --spec-root ${PROJECT_SOURCE_DIR}/cpp/testdata/spec_input --impl ${PROJECT_SOURCE_DIR}/cpp/testdata/spec_input/csv.hpp
+         --type styx_test::Csv -D CSV_SEVEN_MUTANT --backend prng --runs 2000
+         --known ${CMAKE_BINARY_DIR}/m3/keep_going/distinct --work ${CMAKE_BINARY_DIR}/m3/known)
+set_tests_properties(m3_known_skips_failures PROPERTIES
+  PASS_REGULAR_EXPRESSION "matches the Lean oracle\n.*[1-9][0-9]* traces hit known failures" FIXTURES_REQUIRED spec_known)
 add_test(NAME m3_diff_agreeing_impls COMMAND styx check Csv.spec
          --spec-root ${PROJECT_SOURCE_DIR}/cpp/testdata/spec_input --impl ${PROJECT_SOURCE_DIR}/cpp/testdata/spec_input/csv.hpp
          --type styx_test::Csv --impl-b ${PROJECT_SOURCE_DIR}/cpp/testdata/spec_input/csv.hpp --type-b styx_test::Csv
@@ -262,13 +268,32 @@ add_test(NAME m3_diff_finds_divergent_impl COMMAND styx check Csv.spec
          --type styx_test::Csv --impl-b ${PROJECT_SOURCE_DIR}/cpp/testdata/spec_input/csv_variant.hpp
          --type-b styx_test::CsvVariant --runs 2000 --work ${CMAKE_BINARY_DIR}/m3/diff_div)
 set_tests_properties(m3_diff_finds_divergent_impl PROPERTIES
-  PASS_REGULAR_EXPRESSION "B breaks the spec")
+  PASS_REGULAR_EXPRESSION "diff shrink: [0-9]+ ops -> shrunk to 1 op\\(s\\).*B breaks the spec")
 add_test(NAME m3_diff_keep_going_enumerates COMMAND styx check Csv.spec
          --spec-root ${PROJECT_SOURCE_DIR}/cpp/testdata/spec_input --impl ${PROJECT_SOURCE_DIR}/cpp/testdata/spec_input/csv.hpp
          --type styx_test::Csv --impl-b ${PROJECT_SOURCE_DIR}/cpp/testdata/spec_input/csv_variant.hpp
          --type-b styx_test::CsvVariant --runs 4000 --keep-going 2 --work ${CMAKE_BINARY_DIR}/m3/diff_kg)
 set_tests_properties(m3_diff_keep_going_enumerates PROPERTIES
-  PASS_REGULAR_EXPRESSION "2 distinct divergence\\(s\\)")
+  PASS_REGULAR_EXPRESSION "2 distinct divergence\\(s\\)" FIXTURES_SETUP diff_known)
+add_test(NAME m3_diff_flags_shared_spec_break COMMAND styx check Csv.spec
+         --spec-root ${PROJECT_SOURCE_DIR}/cpp/testdata/spec_input --impl ${PROJECT_SOURCE_DIR}/cpp/testdata/spec_input/csv.hpp
+         --type styx_test::Csv --impl-b ${PROJECT_SOURCE_DIR}/cpp/testdata/spec_input/csv.hpp --type-b styx_test::Csv
+         -D CSV_SEVEN_MUTANT --runs 2000 --work ${CMAKE_BINARY_DIR}/m3/diff_shared)
+set_tests_properties(m3_diff_flags_shared_spec_break PROPERTIES
+  PASS_REGULAR_EXPRESSION "[1-9][0-9]* traces where csv.hpp and csv.hpp agree with each other but both fail the check \\(exit 1\\); check the spec first")
+add_test(NAME m3_diff_both_crash_is_reported COMMAND styx check Csv.spec
+         --spec-root ${PROJECT_SOURCE_DIR}/cpp/testdata/spec_input --impl ${PROJECT_SOURCE_DIR}/cpp/testdata/spec_input/csv.hpp
+         --type styx_test::Csv --impl-b ${PROJECT_SOURCE_DIR}/cpp/testdata/spec_input/csv.hpp --type-b styx_test::Csv
+         -D CSV_CRASH_MUTANT --runs 2000 --work ${CMAKE_BINARY_DIR}/m3/diff_crash)
+set_tests_properties(m3_diff_both_crash_is_reported PROPERTIES
+  PASS_REGULAR_EXPRESSION "the recording of both implementations stopped at trace [0-9]+.*both implementations fail on trace [0-9]+ \\(A exit 79, B exit 79\\).*shrunk to 1 op")
+add_test(NAME m3_diff_known_skips_classes COMMAND styx check Csv.spec
+         --spec-root ${PROJECT_SOURCE_DIR}/cpp/testdata/spec_input --impl ${PROJECT_SOURCE_DIR}/cpp/testdata/spec_input/csv.hpp
+         --type styx_test::Csv --impl-b ${PROJECT_SOURCE_DIR}/cpp/testdata/spec_input/csv_variant.hpp
+         --type-b styx_test::CsvVariant --runs 4000 --keep-going 2 --known ${CMAKE_BINARY_DIR}/m3/diff_kg/distinct
+         --work ${CMAKE_BINARY_DIR}/m3/diff_known)
+set_tests_properties(m3_diff_known_skips_classes PROPERTIES
+  PASS_REGULAR_EXPRESSION "[1-9][0-9]* traces hit known divergence classes" FIXTURES_REQUIRED diff_known)
 add_test(NAME m1_codegen_recursion_is_summarized COMMAND styx check Recur.spec
          --spec-root ${PROJECT_SOURCE_DIR}/cpp/testdata/spec_recursion --impl ${PROJECT_SOURCE_DIR}/cpp/testdata/spec_recursion/recur.hpp
          --type styx_test::Recur --backend prng --runs 50 --work ${CMAKE_BINARY_DIR}/m1/recur)
@@ -366,10 +391,29 @@ set_tests_properties(m6_allocator_invariant_mutant PROPERTIES
   PASS_REGULAR_EXPRESSION "styx shrink: exit 4, [0-9]+ ops -> shrunk to [1-4] op\\(s\\)")
 set_tests_properties(m6_allocator_heap_mutant PROPERTIES
   PASS_REGULAR_EXPRESSION "styx shrink: exit 5, [0-9]+ ops -> shrunk to 1 op\\(s\\)")
+set(STYX_CHECK_CHUNKED check Chunked.spec --spec-root ${PROJECT_SOURCE_DIR}/examples/chunked
+    --impl ${PROJECT_SOURCE_DIR}/examples/chunked/chunked.hpp --type chunked_example::Decoder)
+add_test(NAME kit_parser_check COMMAND styx ${STYX_CHECK_CHUNKED} --runs 5000 --work ${CMAKE_BINARY_DIR}/kit/chunked)
+add_test(NAME kit_parser_bare_lf_mutant COMMAND styx ${STYX_CHECK_CHUNKED} -D CHUNKED_BARE_LF_MUTANT --runs 5000
+         --work ${CMAKE_BINARY_DIR}/kit/bare_lf)
+add_test(NAME kit_parser_ctl_mutant COMMAND styx ${STYX_CHECK_CHUNKED} -D CHUNKED_CTL_MUTANT --runs 5000
+         --work ${CMAKE_BINARY_DIR}/kit/ctl)
+set_tests_properties(kit_parser_check PROPERTIES PASS_REGULAR_EXPRESSION "styx gate 4/4 differential fuzz: ok")
+set_tests_properties(kit_parser_bare_lf_mutant PROPERTIES
+  PASS_REGULAR_EXPRESSION "shrunk to 1 op\\(s\\).*Op.decode.*\n      input \"[^\n]*\".*<-- diverges")
+set_tests_properties(kit_parser_ctl_mutant PROPERTIES
+  PASS_REGULAR_EXPRESSION "shrunk to 1 op\\(s\\).*\n      input \"[^\n]*\\\\x00[^\n]*\".*<-- diverges")
+foreach(kind IN ITEMS parser machine)
+  set(dir ${CMAKE_BINARY_DIR}/kit/new_${kind})
+  add_test(NAME kit_new_${kind}_checks COMMAND sh -c
+           "rm -rf ${dir} && $<TARGET_FILE:styx> new ${kind} Scaffold${kind} --dir ${dir} && $<TARGET_FILE:styx> check Scaffold${kind}.spec --spec-root ${dir} --impl ${dir}/scaffold${kind}.hpp --type scaffold${kind}_adapter::Adapter --runs 1000 --work ${dir}/work")
+  set_tests_properties(kit_new_${kind}_checks PROPERTIES PASS_REGULAR_EXPRESSION "styx gate 4/4 differential fuzz: ok")
+endforeach()
 set_tests_properties(m3_check_prng m3_check_prng_mutant_shrinks m3_check_ub_mutant_shrinks m3_check_throw_mutant_explains
   m3_check_libfuzzer m3_check_libfuzzer_mutant_shrinks m4_check_prng m4_check_libfuzzer
   m4_check_mutant_shrinks m5_check_prng m5_check_libfuzzer m5_check_mutant_shrinks m5_check_hardening_mutant_shrinks m5_out_of_tree_check m5_out_of_tree_link_check
   m5_out_of_tree_mutant_shrinks m6_allocator_hybrid_forbid_allocs m6_allocator_overlap_mutant m6_allocator_invariant_mutant m6_allocator_heap_mutant
+  kit_parser_check kit_parser_bare_lf_mutant kit_parser_ctl_mutant kit_new_parser_checks kit_new_machine_checks
   PROPERTIES TIMEOUT 600)
 
 if(STYX_UPSTREAM)

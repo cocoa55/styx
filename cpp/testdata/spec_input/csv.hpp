@@ -3,6 +3,7 @@
 #include "csv_contract.hpp"
 
 #include <cstdint>
+#include <cstdlib>
 #include <expected>
 #include <variant>
 #include <vector>
@@ -22,6 +23,9 @@ namespace styx_test {
   }
 #ifdef CSV_DROP_LAST_MUTANT
   if (field >= 100U) return total;
+#endif
+#ifdef CSV_CRASH_MUTANT
+  if (field == 13U) std::abort();
 #endif
 #ifdef CSV_SEVEN_MUTANT
   if (field == 7U) return total;
