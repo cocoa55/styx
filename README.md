@@ -11,7 +11,7 @@ Lean 4 runs only during builds and tests. Your shipped binary contains no Lean c
 - `StateMachineSpec` models deterministic components (`step : State -> Op -> State × Response`) such as `Styx.RingBuffer`, `Styx.OrderBook`, and `Styx.Inbox`.
 - `RelationalSpec` models non-deterministic or certifying APIs (`check : State -> Op -> Response -> Option State`) such as `Styx.Allocator` or streaming parsers, where multiple outputs are valid while invariants hold.
 
-You can attach `@[cpp_range(lo, hi)]` from `Styx/Range.lean` to structure fields to bound generated integer values and `List`, `Array`, or `ByteArray` lengths.
+You can attach `@[cpp_range(lo, hi)]` from `Styx/Range.lean` to structure fields to bound generated integer values and `List`, `Array`, or `ByteArray` lengths. For a constructor argument, write `cpp_range Op.ctor field (lo, hi)`.
 
 ## How `styx check` works
 

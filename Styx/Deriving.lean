@@ -3,6 +3,7 @@ module
 public import Lean
 public import Styx.WireCodec
 public import Styx.Range
+public import Styx.RangeCmd
 
 public section
 

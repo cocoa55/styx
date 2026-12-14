@@ -39,4 +39,30 @@ def notAField : UInt8 := 0
 /-- error: cpp_range: `StyxTest.Range.notAField` is not a structure field -/
 #guard_msgs in attribute [cpp_range(0, 1)] notAField
 
+inductive Op where
+  | put (key : UInt8) (vals : List UInt16)
+  | name (s : String)
+  | reset
+
+cpp_range Op.put key (0, 7)
+cpp_range Op.put vals (1, 4)
+
+run_meta do
+  let env ← Lean.getEnv
+  unless Styx.Range.get? env (``Op.put ++ `key) == some (0, 7) &&
+      Styx.Range.get? env (``Op.put ++ `vals) == some (1, 4) do
+    Lean.throwError "cpp_range constructor bounds were not recorded"
+
+/-- error: cpp_range: `StyxTest.Range.Op.put` has no field `other` -/
+#guard_msgs in cpp_range Op.put other (0, 1)
+
+/-- error: cpp_range: `StyxTest.Range.Op.name` field `s` has type `String`, not a fixed-width integer or a List/Array/ByteArray -/
+#guard_msgs in cpp_range Op.name s (0, 1)
+
+/-- error: cpp_range: [0, 300] is outside the range of `UInt8` -/
+#guard_msgs in cpp_range Op.put key (0, 300)
+
+/-- error: cpp_range: `StyxTest.Range.notAField` is not a constructor -/
+#guard_msgs in cpp_range notAField x (0, 1)
+
 end StyxTest.Range

@@ -315,7 +315,10 @@ target_compile_options(styx_tally_c PRIVATE -fsanitize=address,undefined -fno-sa
 add_test(NAME m5_out_of_tree_link_check COMMAND styx check Tally.spec --spec-root ${PROJECT_SOURCE_DIR}/examples/tally
          --impl ${PROJECT_SOURCE_DIR}/examples/tally/tally_linked.hpp --type example::LinkedTally
          --link $<TARGET_FILE:styx_tally_c> --runs 3000 --work ${CMAKE_BINARY_DIR}/m5/oot_link)
-set_tests_properties(m5_out_of_tree_check m5_out_of_tree_link_check m5_cpp_range_bounds_list_length PROPERTIES PASS_REGULAR_EXPRESSION "styx gate 4/4 differential fuzz: ok")
+add_test(NAME m5_cpp_range_bounds_ctor_field COMMAND styx ${STYX_CHECK_OOT} -D TALLY_ADD_PROBE --runs 3000
+         --work ${CMAKE_BINARY_DIR}/m5/oot_ctor)
+set_tests_properties(m5_out_of_tree_check m5_out_of_tree_link_check m5_cpp_range_bounds_list_length
+  m5_cpp_range_bounds_ctor_field PROPERTIES PASS_REGULAR_EXPRESSION "styx gate 4/4 differential fuzz: ok")
 set_tests_properties(m5_out_of_tree_mutant_shrinks PROPERTIES
   PASS_REGULAR_EXPRESSION "styx shrink: exit 1, [0-9]+ ops -> shrunk to [1-2] op\\(s\\).*Op.add")
 set(STYX_CHECK_ALLOC check Styx.Allocator.spec --impl ${PROJECT_SOURCE_DIR}/cpp/allocator.hpp --type styx::allocator::Allocator)

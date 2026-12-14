@@ -183,6 +183,15 @@ def fieldRanges (n : Name) : MetaM (Array (Option (Int × Int))) := do
   unless isStructure env n do return #[]
   return (getStructureFields env n).map fun f => Styx.Range.get? env (n ++ f)
 
+def ctorRanges (c : Name) : MetaM (Array (Option (Int × Int))) := do
+  let env ← getEnv
+  let some (.ctorInfo info) := env.find? c | return #[]
+  forallTelescopeReducing info.type fun xs _ => do
+    let mut out := #[]
+    for x in xs[info.numParams:] do
+      out := out.push (Styx.Range.get? env (c ++ (← x.fvarId!.getDecl).userName))
+    return out
+
 def intLiteralOf (ty : Expr) (v : Int) : Option String := do
   let (signed, w) ← intWidth? (← ty.constName?)
   return intLiteral signed w v
@@ -267,7 +276,7 @@ def emitCodec (ns : String) (t : UserType) : M String := do
   | .variant ctors =>
     let mut out := ""
     for (c, fs) in ctors do
-      out := out ++ (← structCodec s!"{ns}::{← ctorStructName t.name c}" fs #[])
+      out := out ++ (← structCodec s!"{ns}::{← ctorStructName t.name c}" fs (← ctorRanges c))
     return out
 
 def cppQualify (_ns : String) (cty : String) : String := cty
@@ -325,6 +334,21 @@ partial def samples (ns : String) (ty : Expr) (lens : Option (List Nat) := none)
   let fn := ty.getAppFn
   let args := ty.getAppArgs
   let cty := cppQualify ns (← cppType ty)
+  let rangedSamples (fields : Array (String × Expr)) (ranges : Array (Option (Int × Int))) :
+      M (Array (Array (Expr × String))) := do
+    let mut fss := #[]
+    for i in [0:fields.size] do
+      let fty := fields[i]!.2
+      let isSeq := fty.getAppFn.constName?.any Styx.Range.seqNames.contains
+      let all ← match ranges[i]?.join with
+        | some (lo, hi) => if isSeq then samples ns fty (some (lengthSamples lo hi)) else samples ns fty
+        | none => samples ns fty
+      fss := fss.push <| match ranges[i]?.join, fty.constName?.bind intWidth? with
+        | some (lo, hi), some (signed, w) =>
+          ([lo, hi, min hi (lo + 1), (lo + hi) / 2].eraseDups.toArray.map fun v =>
+            (intExpr signed w v, intLiteral signed w v))
+        | _, _ => all
+    return fss
   match fn.constName?, args.size with
   | some n, 0 =>
     if let some (signed, w) := intWidth? n then
@@ -343,26 +367,14 @@ partial def samples (ns : String) (ty : Expr) (lens : Option (List Nat) := none)
     match t.shape with
     | .enum ctors => ctors.mapM fun c => do return (mkConst c, s!"{cty}::{← lastName c}")
     | .struct c fields =>
-      let ranges ← fieldRanges n
-      let mut fss := #[]
-      for i in [0:fields.size] do
-        let fty := fields[i]!.2
-        let isSeq := fty.getAppFn.constName?.any Styx.Range.seqNames.contains
-        let all ← match ranges[i]?.join with
-          | some (lo, hi) => if isSeq then samples ns fty (some (lengthSamples lo hi)) else samples ns fty
-          | none => samples ns fty
-        fss := fss.push <| match ranges[i]?.join, fty.constName?.bind intWidth? with
-          | some (lo, hi), some (signed, w) =>
-            ([lo, hi, min hi (lo + 1), (lo + hi) / 2].eraseDups.toArray.map fun v =>
-              (intExpr signed w v, intLiteral signed w v))
-          | _, _ => all
+      let fss ← rangedSamples fields (← fieldRanges n)
       return (zipSamples fss).map fun vs =>
         (mkAppN (mkConst c) (vs.map (·.1)), s!"{cty}\{{", ".intercalate (vs.map (·.2)).toList}}")
     | .variant ctors =>
       let mut out := #[]
       for (c, fields) in ctors do
         let cs := s!"{ns}::{← ctorStructName n c}"
-        let fss ← fields.mapM fun (_, fty) => samples ns fty
+        let fss ← rangedSamples fields (← ctorRanges c)
         for vs in zipSamples fss do
           out := out.push (mkAppN (mkConst c) (vs.map (·.1)),
             s!"{cty}\{{cs}\{{", ".intercalate (vs.map (·.2)).toList}}}")
