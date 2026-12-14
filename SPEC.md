@@ -15,7 +15,7 @@ structure StateMachineSpec (Config State Op Response Observable InitErr : Type)
 ```
 - `RelationalSpec` replaces `step : State → Op → State × Response` with `check : State → Op → Response → Option State` (and `inv_check`) for non-deterministic or certifying algorithms (e.g., allocators, graph algorithms, solvers). `Oracle.step` decodes `Op ++ Response` and returns `#[1]` on acceptance or `#[0]` on rejection without mutating state.
 - `deriving WireCodec` synthesizes Lean codecs at elaboration time (zero circular `lake` builds) + round-trip law `∀ x rest, decode (encode x ++ rest) = .ok (x, rest)`, a field of the class, so every codec carries its proof.
-- `attribute [cpp_range(min, max)] S.field` bounds a fixed-width integer field of structure `S` (fields cannot carry attributes directly). The C++ generator draws that field from `[min, max]` (endpoints weighted), golden samples stay in range, and the shrinker rejects out-of-range candidates. The Lean spec still decides every value it decodes.
+- `attribute [cpp_range(min, max)] S.field` bounds a fixed-width integer field of structure `S` (fields cannot carry attributes directly). The C++ generator draws that field from `[min, max]` (endpoints weighted), golden samples stay in range, and the shrinker rejects out-of-range candidates. The Lean spec still decides every value it decodes. On a `List`/`Array`/`ByteArray` field, `cpp_range(min, max)` bounds its length instead; put the list in a wrapper structure to bound an op argument.
 - Checked integer ops (`Styx.checkedAdd`/`Sub`/`Mul`) for specs that reject overflow; raw `Int64` wraps.
 
 ## 2. Type & Little-Endian Wire Table

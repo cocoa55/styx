@@ -15,8 +15,15 @@ structure Config where
 
 attribute [cpp_range(1, 40)] Config.limit
 
+structure Batch where
+  items : List UInt16
+  deriving Repr, BEq, WireCodec
+
+attribute [cpp_range(1, 3)] Batch.items
+
 inductive Op where
   | add (n : UInt16)
+  | addAll (b : Batch)
   | reset
   deriving Repr, BEq, WireCodec
 
