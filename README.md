@@ -1,48 +1,71 @@
 # styx
 
-`styx` is a Verification-Guided Development tool for C++23. You write a small specification and prove its invariants in Lean 4. `styx` generates a C++23 contract header, compiles the Lean model into a native shared library, and runs hybrid differential fuzzing against your C++23 implementation under AddressSanitizer and UndefinedBehaviorSanitizer.
+`styx` is a Verification-Guided Development tool for C and C++23. You write a small specification and prove its invariants in Lean 4. `styx` generates a C++23 contract header, compiles the Lean model into a native shared library, and runs hybrid differential fuzzing against your implementation under AddressSanitizer and UndefinedBehaviorSanitizer.
 
-Lean 4 runs only during builds and tests. Your shipped C++23 binary contains no Lean code and no Lean runtime.
+Lean 4 runs only during builds and tests. Your shipped binary contains no Lean code and no Lean runtime.
 
 ## Specification models
 
 `styx` supports two Lean 4 specification types in `Styx/Spec.lean`:
 
-- `StateMachineSpec` models deterministic components (`step : State -> Op -> State x Response`) such as `Styx.RingBuffer`, `Styx.OrderBook`, and `Styx.Inbox`.
-- `RelationalSpec` models non-deterministic or certifying algorithms (`check : State -> Op -> Response -> Option State`) such as `Styx.Allocator`, where multiple outputs are valid as long as invariants hold.
+- `StateMachineSpec` models deterministic components (`step : State -> Op -> State × Response`) such as `Styx.RingBuffer`, `Styx.OrderBook`, and `Styx.Inbox`.
+- `RelationalSpec` models non-deterministic or certifying APIs (`check : State -> Op -> Response -> Option State`) such as `Styx.Allocator` or streaming parsers, where multiple outputs are valid while invariants hold.
+
+You can attach `@[cpp_range(lo, hi)]` from `Styx/Range.lean` to structure fields to bound generated integer values and `List`, `Array`, or `ByteArray` lengths.
 
 ## How `styx check` works
 
 Every `styx check` run executes four gates in order and stops at the first failure:
 
-1. **Spec proof and audit:** `lake build` proves your Lean 4 invariants. `Styx.Audit` rejects `sorryAx`, `partial`, `unsafe`, `opaque`, and noncomputable definitions.
-2. **Contract compile:** `clang++ -std=c++23 -Wall -Wextra -Werror` verifies your C++23 type against the generated header and its `Implementation` concept.
-3. **Safe-subset lint:** `clang-tidy` checks your implementation header against `.clang-tidy` to block raw owning pointers, C-style casts, and unchecked narrowing conversions.
-4. **Hybrid fuzzing, sanitizers, and shrinking:** The default `hybrid` backend runs a seeded PRNG with a per-trace `ValuePool` followed by coverage-guided `libFuzzer` over a transactional 5-function C ABI. It checks optional white-box `bool check_invariants() const` methods, enforces zero hot-path heap allocations when you pass `--forbid-allocs`, and shrinks any failure with 4-phase delta debugging (`ddmin`).
+1. **Spec proof and audit.** `lake build` proves your Lean 4 invariants. `Styx.Audit` rejects `sorryAx`, `partial`, `unsafe`, `opaque`, and noncomputable definitions.
+2. **Contract compile.** `clang++ -std=c++23 -Wall -Wextra -Werror` checks your C++23 type against the generated contract header and its `Implementation` concept.
+3. **Safe-subset lint.** `clang-tidy` checks your implementation header against `.clang-tidy` to block raw owning pointers, C-style casts, and unchecked narrowing conversions.
+4. **Hybrid fuzzing, sanitizers, and shrinking.** The default `hybrid` backend runs a seeded PRNG with a per-trace `ValuePool` followed by coverage-guided `libFuzzer` over a transactional 5-function C ABI. It calls optional white-box `bool check_invariants() const` methods, enforces zero hot-path heap allocations under `--forbid-allocs`, links prebuilt third-party libraries via `--link FILE|FLAG`, and shrinks failures with structural shrinking (`Candidates<T>`) before byte-level delta debugging (`ddmin`). Crashes run on a 1 MiB alternate signal stack so implementation segfaults produce shrunk traces and Lean oracle crashes report exit code 80.
+
+## Evidence so far
+
+### Real C and C++ codebases
+
+Running `styx` against four open-source targets shows where a proven oracle beats crash-only fuzzers and where it adds less value:
+
+- **`cpp-httplib` historical replay.** Across `ChunkedDecoder` and `FormDataParser` written as `RelationalSpec` models, `styx` caught 4 of 4 past non-crashing framing, request-smuggling, and multipart bugs (`87d62db`, `#2585`, `#2159`, and `#2557`) within 22 traces and shrank each to 1 operation. Bug `#2557` stayed live for 14 months, including over 2 months under `cpp-httplib`'s crash-only OSS-Fuzz target, because accepting or splitting framing incorrectly never crashes.
+- **`CRoaring` historical replay and audit.** On 32-bit historical commits, `styx` caught 4 of 8 targeted past bugs (`#933`, `#928`, `#889`, and `#944`) and wired `roaring_bitmap_internal_validate` directly into `check_invariants()`. Over 1.2M PRNG traces and 2M `libFuzzer` runs on `master` found no new bugs, because `CRoaring` already ships a `std::set` checker and runs on OSS-Fuzz.
+- **`aklomp/base64` SIMD audit.** Running all codec configurations under UBSan caught signed-shift undefined behavior (`1 << 31` in `lib/codec_choose.c`) on the first auto-detected AVX-512 trace.
+
+### AI agent loop
+
+In a 3-tier blind-versus-`styx` benchmark on `MatchingV2` (18 clean trials across Frontier, Flash, and Flash Lite, each judged at 200,000 PRNG traces and 100,000 `libFuzzer` runs):
+
+- Frontier with `styx` cut median wall time from 287 seconds to 95 seconds, a 3.0x speedup, and cut median output tokens from 43,768 to 11,279.
+- Flash with `styx` matched Frontier blind on all four gates in 65 seconds and 12,144 output tokens. Flash Lite with `styx` passed 3 of 3 clean trials in 56 seconds and 12,923 output tokens.
+- On that standard-library task, all three tiers already passed behavioral fuzzing blind once one `clang-tidy` warning in Flash Lite was silenced. Behavioral accuracy gains appear when the C++ implementation diverges sharply from the simple specification, such as zero-allocation intrusive data structures or streaming parsers.
 
 ## Quick start
 
 Build and run the full test suite in Docker:
 
 ```sh
-docker build --progress=plain -t styx:ci .
+	docker build --progress=plain -t styx:ci .
 ```
 
-Check an implementation against an in-tree or out-of-tree spec:
+Check an in-tree spec, an out-of-tree spec, or a wrapper linked against prebuilt C code:
 
 ```sh
-./build/styx check Styx.Allocator.spec --impl cpp/allocator.hpp --type styx::allocator::Allocator --forbid-allocs
-./build/styx check Tally.spec --spec-root examples/tally --impl examples/tally/tally.hpp --type example::Tally
+	./build/styx check Styx.Allocator.spec --impl cpp/allocator.hpp --type styx::allocator::Allocator --forbid-allocs
+	./build/styx check Tally.spec --spec-root examples/tally --impl examples/tally/tally.hpp --type example::Tally
+	./build/styx check Tally.spec --spec-root examples/tally --impl examples/tally/tally_linked.hpp --type example::LinkedTally --link ./build/libstyx_tally_c.a
 ```
 
 ## Repository layout
 
-- `Styx/` holds the core Lean 4 library (`Spec.lean`, `WireCodec.lean`, `Deriving.lean`, `Audit.lean`, `Oracle.lean`, `Explain.lean`) and built-in specs (`RingBuffer`, `OrderBook`, `Allocator`, `Inbox`, and upstream adapters).
-- `StyxCodegen/` holds the Lean 4 metaprogramming generator (`Main.lean`) and C++ wire runtime (`runtime.hpp`).
+- `Styx/` holds the core Lean 4 library (`Spec.lean`, `WireCodec.lean`, `Deriving.lean`, `Range.lean`, `Audit.lean`, `Oracle.lean`, `Explain.lean`) and built-in specifications (`RingBuffer`, `OrderBook`, `Allocator`, `Inbox`, and `Upstream`).
+- `StyxCodegen/` holds the Lean 4 code generator (`Main.lean`) and C++ wire runtime (`runtime.hpp`).
 - `ffi/` holds the Lean runtime bridge (`styx_ffi_bridge.c`) and transactional handle table (`styx_oracle.c`).
 - `cpp/` holds the `styx` CLI (`styx_cli.cpp`), differential runner and shrinker (`styx_check.hpp`), and reference C++23 implementations.
+- `examples/tally/` holds a minimal out-of-tree specification, C++23 implementation, and C link example.
 - `SPEC.md` defines the wire format, type table, C ABI, and verification gates.
-- `AGENTS.md` lists project constraints and milestones (`M0` through `M6`).
+- `VISION.md` states the target audience, 3-month goals, and roadmap.
+- `AGENTS.md` lists project constraints and completed milestones (`M0` through `M6`).
 
 ## Scope
 
