@@ -432,8 +432,9 @@ unsafe def generate (specName : Name) (outDir : System.FilePath) : MetaM Unit :=
   Styx.Audit.audit specName
   let info ← getConstInfo specName
   let specTy ← whnfR info.type
-  unless specTy.isAppOf `Styx.StateMachineSpec do
-    throwError "styx-codegen: `{specName}` is not a Styx.StateMachineSpec"
+  let isRelational := specTy.isAppOf `Styx.RelationalSpec
+  unless specTy.isAppOf `Styx.StateMachineSpec || isRelational do
+    throwError "styx-codegen: `{specName}` is neither a Styx.StateMachineSpec nor a Styx.RelationalSpec"
   let a := specTy.getAppArgs
   let (configTy, opTy, responseTy, observableTy, initErrTy) := (a[0]!, a[2]!, a[3]!, a[4]!, a[5]!)
   let specPrefix := specName.getPrefix
@@ -499,34 +500,36 @@ unsafe def generate (specName : Name) (outDir : System.FilePath) : MetaM Unit :=
       tables := tables ++ s!"inline constexpr std::array<styx::MutantRow, {rows.size}> kMutants{tyIdx}\{\{\n{rowsLit rows}}};\n\n"
       mutation := mutation ++ s!"  failures += styx::check_mutants<{cty}>(\"{label}\", kVectors, kMutants{tyIdx});\n"
       tyIdx := tyIdx + 1
-    let cfgs := (← samples ns configTy).extract 0 6
-    let ops ← samples ns opTy
-    let n := ops.size
-    let mut seed := 0x5eed
     let mut traceRows := #[]
-    for (c, _) in cfgs do
-      for _ in [0:tracesPerConfig] do
-        let mut seq := []
-        for _ in [0:traceLength] do
-          seed := lcgNext seed
-          seq := seq ++ [ops[lcgPick seed n]!.1]
-        let opsLit ← mkListLit opTy seq
-        let tr ← mkAppM `Styx.StateMachineSpec.encodeTrace #[c, opsLit]
-        let tx ← mkAppM `Styx.StateMachineSpec.transcript #[mkConst specName, c, opsLit]
-        let r ← evalByteLists #[tr, tx]
-        let tOff := blob.size
-        blob := blob ++ r[0]!.toArray
-        let xOff := blob.size
-        blob := blob ++ r[1]!.toArray
-        traceRows := traceRows.push s!"\{{tOff}, {r[0]!.length}, {xOff}, {r[1]!.length}}"
+    if !isRelational then
+      let cfgs := (← samples ns configTy).extract 0 6
+      let ops ← samples ns opTy
+      let n := ops.size
+      let mut seed := 0x5eed
+      for (c, _) in cfgs do
+        for _ in [0:tracesPerConfig] do
+          let mut seq := []
+          for _ in [0:traceLength] do
+            seed := lcgNext seed
+            seq := seq ++ [ops[lcgPick seed n]!.1]
+          let opsLit ← mkListLit opTy seq
+          let tr ← mkAppM `Styx.StateMachineSpec.encodeTrace #[c, opsLit]
+          let tx ← mkAppM `Styx.StateMachineSpec.transcript #[mkConst specName, c, opsLit]
+          let r ← evalByteLists #[tr, tx]
+          let tOff := blob.size
+          blob := blob ++ r[0]!.toArray
+          let xOff := blob.size
+          blob := blob ++ r[1]!.toArray
+          traceRows := traceRows.push s!"\{{tOff}, {r[0]!.length}, {xOff}, {r[1]!.length}}"
     tables := tables ++ s!"inline constexpr std::array<styx::TraceRow, {traceRows.size}> kTraces\{\{\n{rowsLit traceRows}}};\n\n"
     let traces := "  failures += styx::check_traces(kVectors, kTraces, [](std::span<const std::uint8_t> bytes) { return run_bytes<T>(bytes); });\n"
     tables := s!"inline constexpr std::array<std::uint8_t, {blob.size}> kVectors\{\{\n{blobLit blob}}};\n\n" ++ tables
+    let relFlag := if isRelational then "true" else "false"
     let harness :=
       s!"#pragma once\n\n#include \"{file}_contract.hpp\"\n\n{runtime}\nnamespace styx \{\n\n{codecs}}\n\n" ++
       s!"namespace {ns} \{\n\n" ++
       "struct Trace {\n  spec::Config config{};\n  std::vector<spec::Op> ops;\n};\n\n" ++
-      s!"struct Harness \{\n  using Config = spec::Config;\n  using Op = spec::Op;\n  using Response = spec::Response;\n  using Observable = spec::Observable;\n  using InitError = spec::InitError;\n  static constexpr std::string_view name = \"{file}\";\n};\n\n" ++
+      s!"struct Harness \{\n  using Config = spec::Config;\n  using Op = spec::Op;\n  using Response = spec::Response;\n  using Observable = spec::Observable;\n  using InitError = spec::InitError;\n  static constexpr bool relational = {relFlag};\n  static constexpr std::string_view name = \"{file}\";\n};\n\n" ++
       "[[nodiscard]] inline std::optional<Trace> decode_trace(std::span<const std::uint8_t> bytes) {\n  styx::ByteCursor in(bytes);\n  auto config = styx::Codec<spec::Config>::decode(in);\n  if (!config) return std::nullopt;\n  Trace trace{*config, {}};\n  while (!in.at_end()) {\n    auto op = styx::Codec<spec::Op>::decode(in);\n    if (!op) return std::nullopt;\n    trace.ops.push_back(*op);\n  }\n  return trace;\n}\n\n" ++
       "template <Implementation T>\n[[nodiscard]] std::vector<std::uint8_t> execute_trace(const Trace& trace) {\n  std::vector<std::uint8_t> out;\n  auto created = T::create(trace.config);\n  if (!created) {\n    out.push_back(1);\n    styx::Codec<spec::InitError>::encode(out, created.error());\n    return out;\n  }\n  out.push_back(0);\n  T& machine = *created;\n  styx::Codec<spec::Observable>::encode(out, std::as_const(machine).observe());\n  for (const auto& op : trace.ops) {\n    styx::Codec<spec::Response>::encode(out, machine.step(op));\n    styx::Codec<spec::Observable>::encode(out, std::as_const(machine).observe());\n  }\n  return out;\n}\n\n" ++
       "template <Implementation T>\n[[nodiscard]] std::optional<std::vector<std::uint8_t>> run_bytes(std::span<const std::uint8_t> bytes) {\n  auto trace = decode_trace(bytes);\n  if (!trace) return std::nullopt;\n  return execute_trace<T>(*trace);\n}\n\n" ++
@@ -541,7 +544,10 @@ unsafe def generate (specName : Name) (outDir : System.FilePath) : MetaM Unit :=
   IO.FS.writeFile (outDir / s!"{file}_harness.hpp") harness
 
 unsafe def explain (specName : Name) (trace impl : List UInt8) : MetaM String := do
-  let e ← mkAppM `Styx.Explain.explain #[mkConst specName, toExpr trace, toExpr impl]
+  let info ← getConstInfo specName
+  let specTy ← whnfR info.type
+  let fnName := if specTy.isAppOf `Styx.RelationalSpec then `Styx.Explain.explainRelational else `Styx.Explain.explain
+  let e ← mkAppM fnName #[mkConst specName, toExpr trace, toExpr impl]
   let out ← evalExpr String (mkConst ``String) e
   return out.replace s!"{specName.getPrefix}." ""
 

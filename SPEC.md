@@ -13,6 +13,7 @@ structure StateMachineSpec (Config State Op Response Observable InitErr : Type)
   inv_step  : ∀ s op, Invariant s → Invariant (step s op).1
   init_ok   : ∃ c s, init c = .ok s
 ```
+- `RelationalSpec` replaces `step : State → Op → State × Response` with `check : State → Op → Response → Option State` (and `inv_check`) for non-deterministic or certifying algorithms (e.g., allocators, graph algorithms, solvers). `Oracle.step` decodes `Op ++ Response` and returns `#[1]` on acceptance or `#[0]` on rejection without mutating state.
 - `deriving WireCodec` synthesizes Lean codecs at elaboration time (zero circular `lake` builds) + round-trip law `∀ x rest, decode (encode x ++ rest) = .ok (x, rest)`, a field of the class, so every codec carries its proof.
 - `attribute [cpp_range(min, max)] S.field` bounds a fixed-width integer field of structure `S` (fields cannot carry attributes directly). The C++ generator draws that field from `[min, max]` (endpoints weighted), golden samples stay in range, and the shrinker rejects out-of-range candidates. The Lean spec still decides every value it decodes.
 - Checked integer ops (`Styx.checkedAdd`/`Sub`/`Mul`) for specs that reject overflow; raw `Int64` wraps.
@@ -57,8 +58,8 @@ void    styx_oracle_free(uint64_t h);
 1. **Spec Proof + Audit:** `lake build` + `Lean.collectAxioms` (ban `sorryAx`) + `ConstantInfo` check (ban `partial`/`unsafe`).
 2. **Contract Compile:** `clang++ -std=c++23 -Wall -Wextra -Werror`.
 3. **Safe-Subset Lint:** `clang-tidy` (no raw owning pointers, C-style casts, narrowing).
-4. **Diff Fuzz + Sanitizers:** PRNG (default) or `libFuzzer` with `-fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer`, `UBSAN_OPTIONS=halt_on_error=1:exitcode=78`, `ASAN_OPTIONS=detect_leaks=0:alloc_dealloc_mismatch=0:exitcode=77`. Drivers build with `_LIBCPP_HARDENING_MODE_EXTENSIVE`. An uncaught exception, `abort`, or libc++ hardening trap in the implementation exits 79.
-- **Shrinker (in-process or `--replay-trace` on exit 77/78/79):** (1) truncate at `divergence_step` → (2) binary-search `Config` → (3) `ddmin` over `ops` → (4) shrink `Op` payloads.
+4. **Diff Fuzz + Sanitizers:** Default `hybrid` backend (PRNG `--runs` followed by `libFuzzer` `--fuzz-runs`, falling back to `prng` if no fuzzer runtime exists), with `-fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer`, `UBSAN_OPTIONS=halt_on_error=1:abort_on_error=0:exitcode=78`, `ASAN_OPTIONS=detect_leaks=0:alloc_dealloc_mismatch=0:abort_on_error=0:exitcode=77`. Drivers build with `_LIBCPP_HARDENING_MODE_EXTENSIVE`. Optional white-box `bool check_invariants() const` (exit 4) and `--forbid-allocs` via ASan malloc hooks during `step`/`observe` (exit 5). An uncaught exception, `abort`, or libc++ hardening trap exits 79.
+- **Shrinker (in-process for exits 1/4/5, `--replay-trace` for exits 77/78/79):** (1) truncate at `divergence_step` → (2) binary-search `Config` → (3) `ddmin` over `ops` → (4) shrink `Op` payloads.
 - The minimal trace is printed op by op, spec vs implementation, by `styx-codegen --explain <spec> <trace> [impl-transcript]` (needs `Repr` on the spec's wire types).
 
 ## 6. Registering a Spec

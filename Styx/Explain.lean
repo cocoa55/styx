@@ -103,4 +103,58 @@ def explain (spec : StateMachineSpec Config State Op Response Observable InitErr
         diverged := true
   return out
 
+def explainRelational (spec : RelationalSpec Config State Op Response Observable InitErr)
+    (trace impl : List UInt8) : String := Id.run do
+  let .ok (c, rest) := decode (α := Config) trace | return "styx explain: cannot decode config\n"
+  let .ok ops := decodeOps (Op := Op) trace.length rest | return "styx explain: cannot decode ops\n"
+  let actual : Option (Outcome Response Observable InitErr) :=
+    if impl.isEmpty then none else decodeImpl ops.length impl
+  let implNote := if impl.isEmpty then "  (implementation produced no transcript)\n" else ""
+  let mut out := s!"config {fmt c}\n{implNote}"
+  match spec.init c with
+  | .error e =>
+    out := out ++ s!"init  spec  init rejected {fmt e}\n"
+    if let some a := actual then
+      let same := match a with | .rejected e' => encode e == encode e' | _ => false
+      out := out ++ s!"      impl  {describe a}{if same then "" else "   <-- diverges"}\n"
+    return out
+  | .ok s0 =>
+    let o0 := spec.observe s0
+    out := out ++ s!"init  spec  observe {fmt o0}\n"
+    let initSame := match actual with
+      | some (.started o0' _) => encode o0 == encode o0'
+      | _ => false
+    if let some a := actual then
+      out := out ++ s!"      impl  {describe a}{if initSame then "" else "   <-- diverges"}\n"
+    let implSteps := match actual with
+      | some (.started _ ss) => ss
+      | _ => []
+    let mut cur := s0
+    let mut diverged := actual.isSome && !initSame
+    for (op, i) in ops.zipIdx do
+      out := out ++ s!"op {i + 1}  {fmt op}\n"
+      match implSteps[i]? with
+      | some (r', o') =>
+        if diverged then
+          out := out ++ s!"      impl  {stepLine r' o'}\n"
+        else
+          match spec.check cur op r' with
+          | none =>
+            out := out ++ "      spec  REJECTED response by check(state, op, resp)\n"
+            out := out ++ s!"      impl  {stepLine r' o'}   <-- diverges\n"
+            diverged := true
+          | some next =>
+            cur := next
+            let expectedObs := spec.observe cur
+            let obsSame := encode expectedObs == encode o'
+            out := out ++ s!"      spec  ACCEPTED response, observe {fmt expectedObs}\n"
+            let mark := if obsSame then "" else "   <-- diverges"
+            if !obsSame then diverged := true
+            out := out ++ s!"      impl  {stepLine r' o'}{mark}\n"
+      | none =>
+        if actual.isSome && !diverged then
+          out := out ++ "      impl  (no output: crashed or threw here)   <-- diverges\n"
+          diverged := true
+    return out
+
 end Styx.Explain

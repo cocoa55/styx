@@ -13,28 +13,69 @@ inductive InitResult (σ : Type) where
   | rejected (bytes : ByteArray)
   | ok (state : σ)
 
+class OracleSpec (Spec : Type) where
+  State   : Type
+  init    : Spec → ByteArray → InitResult State
+  step    : Spec → State → ByteArray → Option (State × ByteArray)
+  observe : Spec → State → ByteArray
+
+section Instances
+
 variable {Config State Op Response Observable InitErr : Type}
   [WireCodec Config] [WireCodec Op] [WireCodec Response] [WireCodec Observable] [WireCodec InitErr]
 
-def init (spec : StateMachineSpec Config State Op Response Observable InitErr)
-    (cfg : ByteArray) : InitResult State :=
-  match decodeBytes (α := Config) cfg with
-  | .error _ => .decodeError
-  | .ok c =>
-    match spec.init c with
-    | .error e => .rejected (encodeBytes e)
-    | .ok s => .ok s
+instance : OracleSpec (StateMachineSpec Config State Op Response Observable InitErr) where
+  State := State
+  init spec cfg :=
+    match decodeBytes (α := Config) cfg with
+    | .error _ => .decodeError
+    | .ok c =>
+      match spec.init c with
+      | .error e => .rejected (encodeBytes e)
+      | .ok s => .ok s
+  step spec s op :=
+    match decodeBytes (α := Op) op with
+    | .error _ => none
+    | .ok o =>
+      let (s', r) := spec.step s o
+      some (s', encodeBytes r)
+  observe spec s := encodeBytes (spec.observe s)
 
-def step (spec : StateMachineSpec Config State Op Response Observable InitErr)
-    (s : State) (op : ByteArray) : Option (State × ByteArray) :=
-  match decodeBytes (α := Op) op with
-  | .error _ => none
-  | .ok o =>
-    let (s', r) := spec.step s o
-    some (s', encodeBytes r)
+instance : OracleSpec (RelationalSpec Config State Op Response Observable InitErr) where
+  State := State
+  init spec cfg :=
+    match decodeBytes (α := Config) cfg with
+    | .error _ => .decodeError
+    | .ok c =>
+      match spec.init c with
+      | .error e => .rejected (encodeBytes e)
+      | .ok s => .ok s
+  step spec s opAndResp :=
+    match decode (α := Op) opAndResp.data.toList with
+    | .error _ => none
+    | .ok (o, rest) =>
+      match decode (α := Response) rest with
+      | .error _ => none
+      | .ok (r, tail) =>
+        if !tail.isEmpty then none
+        else
+          match spec.check s o r with
+          | some s' => some (s', ByteArray.mk #[1])
+          | none    => some (s,  ByteArray.mk #[0])
+  observe spec s := encodeBytes (spec.observe s)
 
-def observe (spec : StateMachineSpec Config State Op Response Observable InitErr)
-    (s : State) : ByteArray :=
-  encodeBytes (spec.observe s)
+end Instances
+
+def init {Spec : Type} [OracleSpec Spec] (spec : Spec) (cfg : ByteArray) :
+    InitResult (OracleSpec.State Spec) :=
+  OracleSpec.init spec cfg
+
+def step {Spec : Type} [OracleSpec Spec] (spec : Spec) (s : OracleSpec.State Spec)
+    (op : ByteArray) : Option (OracleSpec.State Spec × ByteArray) :=
+  OracleSpec.step spec s op
+
+def observe {Spec : Type} [OracleSpec Spec] (spec : Spec) (s : OracleSpec.State Spec) :
+    ByteArray :=
+  OracleSpec.observe spec s
 
 end Styx.Oracle

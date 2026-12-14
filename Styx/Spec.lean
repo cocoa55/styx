@@ -17,6 +17,17 @@ structure StateMachineSpec (Config State Op Response Observable InitErr : Type)
   inv_step  : ∀ s op, Invariant s → Invariant (step s op).1
   init_ok   : ∃ c s, init c = .ok s
 
+structure RelationalSpec (Config State Op Response Observable InitErr : Type)
+    [WireCodec Config] [WireCodec Op] [WireCodec Response]
+    [WireCodec Observable] [WireCodec InitErr] where
+  init      : Config → Except InitErr State
+  check     : State → Op → Response → Option State
+  observe   : State → Observable
+  Invariant : State → Prop
+  inv_init  : ∀ c s, init c = .ok s → Invariant s
+  inv_check : ∀ s op resp s', Invariant s → check s op resp = some s' → Invariant s'
+  init_ok   : ∃ c s, init c = .ok s
+
 namespace StateMachineSpec
 
 variable {Config State Op Response Observable InitErr : Type}

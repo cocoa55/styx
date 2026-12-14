@@ -31,6 +31,7 @@
 #include <vector>
 
 #if defined(STYX_SANITIZED)
+#include <sanitizer/allocator_interface.h>
 #include <sanitizer/common_interface_defs.h>
 #endif
 
@@ -44,8 +45,66 @@ using Segments = std::vector<Bytes>;
 inline constexpr int kPass = 0;
 inline constexpr int kMismatch = 1;
 inline constexpr int kOracleError = 2;
+inline constexpr int kInvariantFailed = 4;
+inline constexpr int kAllocForbidden = 5;
 inline constexpr int kCrash = 79;
 inline constexpr int kUsage = 64;
+
+inline int g_alloc_guard_depth = 0;
+inline std::uint64_t g_forbidden_allocs = 0;
+
+inline void on_forbidden_malloc(const volatile void*, std::size_t) noexcept {
+  if (g_alloc_guard_depth > 0) ++g_forbidden_allocs;
+}
+
+inline void on_forbidden_free(const volatile void*) noexcept {}
+
+inline void install_alloc_hook_once() {
+#if defined(STYX_SANITIZED) && defined(STYX_FORBID_ALLOCS)
+  static const bool installed = [] {
+    return __sanitizer_install_malloc_and_free_hooks(on_forbidden_malloc, on_forbidden_free) == 1;
+  }();
+  static_cast<void>(installed);
+#endif
+}
+
+struct AllocGuard {
+  AllocGuard() noexcept {
+#if defined(STYX_FORBID_ALLOCS)
+    g_forbidden_allocs = 0;
+    ++g_alloc_guard_depth;
+#endif
+  }
+  ~AllocGuard() noexcept {
+#if defined(STYX_FORBID_ALLOCS)
+    --g_alloc_guard_depth;
+#endif
+  }
+  AllocGuard(const AllocGuard&) = delete;
+  AllocGuard& operator=(const AllocGuard&) = delete;
+};
+
+template <class Impl>
+[[nodiscard]] bool check_whitebox_invariants(const Impl& machine) {
+  if constexpr (requires(const Impl& m) { { m.check_invariants() } -> std::same_as<bool>; }) {
+    return machine.check_invariants();
+  }
+  return true;
+}
+
+[[nodiscard]] inline const char* verdict_name(int code) noexcept {
+  switch (code) {
+    case kMismatch: return "divergence";
+    case kInvariantFailed: return "white-box invariant violation";
+    case kAllocForbidden: return "forbidden hot-path allocation";
+    case kOracleError: return "oracle error";
+    default: return "failure";
+  }
+}
+
+[[nodiscard]] inline bool is_in_process_shrinkable(int code) noexcept {
+  return code == kMismatch || code == kInvariantFailed || code == kAllocForbidden;
+}
 
 class ValuePool {
  public:
@@ -152,31 +211,75 @@ template <class H, class R>
   return trace;
 }
 
-template <class H, class Impl, class Sink>
-[[nodiscard]] Segments run_impl(const Trace<H>& trace, Sink sink) {
+struct ImplRun {
   Segments segs;
+  int fault = kPass;
+  std::size_t fault_step = 0;
+};
+
+template <class H, class Impl, class Sink>
+[[nodiscard]] ImplRun run_impl_checked(const Trace<H>& trace, Sink sink) {
+  ImplRun out;
   Bytes head;
   auto created = Impl::create(trace.config);
   if (!created) {
     head.push_back(1);
     append(head, created.error());
     sink(head);
-    segs.push_back(std::move(head));
-    return segs;
+    out.segs.push_back(std::move(head));
+    return out;
+  }
+  Impl& machine = *created;
+  if (!check_whitebox_invariants(std::as_const(machine))) {
+    out.fault = kInvariantFailed;
+    out.fault_step = 0;
+    return out;
   }
   head.push_back(0);
-  Impl& machine = *created;
-  append(head, std::as_const(machine).observe());
-  sink(head);
-  segs.push_back(std::move(head));
-  for (const auto& op : trace.ops) {
-    Bytes seg;
-    append(seg, machine.step(op));
-    append(seg, std::as_const(machine).observe());
-    sink(seg);
-    segs.push_back(std::move(seg));
+  typename H::Observable obs0{};
+  {
+    AllocGuard guard;
+    obs0 = std::as_const(machine).observe();
   }
-  return segs;
+  if (g_forbidden_allocs > 0) {
+    out.fault = kAllocForbidden;
+    out.fault_step = 0;
+    return out;
+  }
+  append(head, obs0);
+  sink(head);
+  out.segs.push_back(std::move(head));
+  for (std::size_t i = 0; i < trace.ops.size(); ++i) {
+    const auto& op = trace.ops[i];
+    typename H::Response resp{};
+    typename H::Observable obs{};
+    {
+      AllocGuard guard;
+      resp = machine.step(op);
+      obs = std::as_const(machine).observe();
+    }
+    if (g_forbidden_allocs > 0) {
+      out.fault = kAllocForbidden;
+      out.fault_step = i + 1;
+      return out;
+    }
+    if (!check_whitebox_invariants(std::as_const(machine))) {
+      out.fault = kInvariantFailed;
+      out.fault_step = i + 1;
+      return out;
+    }
+    Bytes seg;
+    append(seg, resp);
+    append(seg, obs);
+    sink(seg);
+    out.segs.push_back(std::move(seg));
+  }
+  return out;
+}
+
+template <class H, class Impl, class Sink>
+[[nodiscard]] Segments run_impl(const Trace<H>& trace, Sink sink) {
+  return run_impl_checked<H, Impl>(trace, std::move(sink)).segs;
 }
 
 template <class H, class Impl>
@@ -320,16 +423,82 @@ inline void install_crash_handlers() {
 }
 
 template <class H, class Impl>
+[[nodiscard]] Verdict judge_relational(const Trace<H>& trace) {
+  styx_oracle_runtime_init();
+  OracleHandle oracle;
+  Bytes cfg;
+  append(cfg, trace.config);
+  const std::int32_t status = oracle.init(cfg);
+  if (status != STYX_OK && status != STYX_INIT_REJECTED) return {kOracleError, 0};
+  Bytes expected_head{status == STYX_OK ? std::uint8_t{0} : std::uint8_t{1}};
+  if (oracle.observe(expected_head) != STYX_OK) return {kOracleError, 0};
+
+  auto created = Impl::create(trace.config);
+  if (!created) {
+    Bytes actual_head{1};
+    append(actual_head, created.error());
+    return actual_head == expected_head ? Verdict{kPass, 0} : Verdict{kMismatch, 0};
+  }
+  if (status != STYX_OK) return {kMismatch, 0};
+
+  Impl& machine = *created;
+  if (!check_whitebox_invariants(std::as_const(machine))) return {kInvariantFailed, 0};
+  typename H::Observable obs0{};
+  {
+    AllocGuard guard;
+    obs0 = std::as_const(machine).observe();
+  }
+  if (g_forbidden_allocs > 0) return {kAllocForbidden, 0};
+  Bytes actual_head{0};
+  append(actual_head, obs0);
+  if (actual_head != expected_head) return {kMismatch, 0};
+
+  for (std::size_t i = 0; i < trace.ops.size(); ++i) {
+    const auto& op = trace.ops[i];
+    typename H::Response resp{};
+    typename H::Observable obs{};
+    {
+      AllocGuard guard;
+      resp = machine.step(op);
+      obs = std::as_const(machine).observe();
+    }
+    if (g_forbidden_allocs > 0) return {kAllocForbidden, i + 1};
+    if (!check_whitebox_invariants(std::as_const(machine))) return {kInvariantFailed, i + 1};
+
+    Bytes payload;
+    append(payload, op);
+    append(payload, resp);
+    Bytes verdict;
+    if (oracle.step(payload, verdict) != STYX_OK) return {kOracleError, i + 1};
+    if (verdict.size() != 1 || verdict[0] != 1) return {kMismatch, i + 1};
+
+    Bytes expected_obs;
+    if (oracle.observe(expected_obs) != STYX_OK) return {kOracleError, i + 1};
+    Bytes actual_obs;
+    append(actual_obs, obs);
+    if (actual_obs != expected_obs) return {kMismatch, i + 1};
+  }
+  return {kPass, 0};
+}
+
+template <class H, class Impl>
 [[nodiscard]] Verdict judge(const Trace<H>& trace) {
+  install_alloc_hook_once();
   g_current = encode_trace(trace);
+  if constexpr (requires { H::relational; }) {
+    if constexpr (H::relational) {
+      return judge_relational<H, Impl>(trace);
+    }
+  }
   const auto oracle = run_oracle(trace);
   if (!oracle) return {kOracleError, 0};
-  const Segments impl = run_impl<H, Impl>(trace);
-  const std::size_t n = std::min(impl.size(), oracle->size());
+  const ImplRun impl = run_impl_checked<H, Impl>(trace, [](const Bytes&) {});
+  if (impl.fault != kPass) return {impl.fault, impl.fault_step};
+  const std::size_t n = std::min(impl.segs.size(), oracle->size());
   for (std::size_t i = 0; i < n; ++i) {
-    if (impl[i] != (*oracle)[i]) return {kMismatch, i};
+    if (impl.segs[i] != (*oracle)[i]) return {kMismatch, i};
   }
-  if (impl.size() != oracle->size()) return {kMismatch, n};
+  if (impl.segs.size() != oracle->size()) return {kMismatch, n};
   return {kPass, 0};
 }
 
@@ -359,7 +528,7 @@ inline std::string hex(const Bytes& bytes) {
 }
 
 [[nodiscard]] inline int replay_out_of_process(const std::string& path) {
-  posix_spawn_file_actions_t actions;
+  posix_spawn_file_actions_t actions{};
   posix_spawn_file_actions_init(&actions);
   posix_spawn_file_actions_addopen(&actions, STDOUT_FILENO, "/dev/null", O_WRONLY, 0);
   posix_spawn_file_actions_addopen(&actions, STDERR_FILENO, "/dev/null", O_WRONLY, 0);
@@ -400,8 +569,8 @@ class Shrinker {
  private:
   bool fails(const Trace<H>& t) {
     ++tried_;
-    if (code_ == kMismatch) {
-      return judge<H, Impl>(t).code == kMismatch;
+    if (is_in_process_shrinkable(code_)) {
+      return judge<H, Impl>(t).code == code_;
     }
     write_file(scratch_, encode_trace(t));
     return replay_out_of_process(scratch_) == code_;
@@ -414,7 +583,7 @@ class Shrinker {
   }
 
   void phase_truncate(std::size_t divergence) {
-    if (code_ == kMismatch) {
+    if (is_in_process_shrinkable(code_)) {
       if (divergence < best_.ops.size()) {
         Trace<H> t = best_;
         t.ops.resize(divergence);
@@ -529,7 +698,7 @@ int shrink_and_report(const Bytes& original, const std::string& out_path) {
     return kMismatch;
   }
   std::size_t divergence = trace->ops.size();
-  if (code == kMismatch) divergence = judge<H, Impl>(*trace).step;
+  if (is_in_process_shrinkable(code)) divergence = judge<H, Impl>(*trace).step;
   Shrinker<H, Impl> shrinker(*trace, code, scratch);
   const Trace<H>& best = shrinker.run(divergence);
   const Bytes shrunk = encode_trace(best);
@@ -556,8 +725,7 @@ int replay(const std::string& path) {
   const auto trace = decode_trace<H>(*bytes);
   if (!trace) return kUsage;
   const Verdict v = judge<H, Impl>(*trace);
-  if (v.code == kMismatch) std::printf("styx replay: divergence at step %zu\n", v.step);
-  if (v.code == kOracleError) std::printf("styx replay: oracle error\n");
+  if (v.code != kPass) std::printf("styx replay: %s at step %zu\n", verdict_name(v.code), v.step);
   return v.code;
 }
 
@@ -618,16 +786,17 @@ int main(int argc, char** argv) {
     if (!bytes) return kUsage;
     return shrink_and_report<H, Impl>(*bytes, *shrink_path + ".min");
   }
+  install_alloc_hook_once();
   SplitMix64 rng(seed);
   for (std::uint64_t run = 0; run < runs; ++run) {
     const Trace<H> trace = arbitrary_trace<H>(rng, static_cast<std::size_t>(max_ops));
     const Verdict v = judge<H, Impl>(trace);
     if (v.code == kPass) continue;
     write_file(g_artifact, g_current);
-    std::printf("styx check: %s at run %llu, step %zu (seed %llu); trace written to %s\n",
-                v.code == kMismatch ? "divergence" : "oracle error", static_cast<unsigned long long>(run),
-                v.step, static_cast<unsigned long long>(seed), g_artifact.c_str());
-    if (v.code != kMismatch) return v.code;
+    std::printf("styx check: %s at run %llu, step %zu (seed %llu); trace written to %s\n", verdict_name(v.code),
+                static_cast<unsigned long long>(run), v.step, static_cast<unsigned long long>(seed),
+                g_artifact.c_str());
+    if (!is_in_process_shrinkable(v.code)) return v.code;
     return shrink_and_report<H, Impl>(g_current, g_artifact + ".min");
   }
   std::printf("styx check: %llu traces, %s matches the Lean oracle\n", static_cast<unsigned long long>(runs),
@@ -638,6 +807,7 @@ int main(int argc, char** argv) {
 #if defined(STYX_LIBFUZZER)
 template <class H, class Impl>
 int fuzz_one(const std::uint8_t* data, std::size_t size, std::size_t max_ops) {
+  install_alloc_hook_once();
   ByteRng rng(std::span<const std::uint8_t>(data, size));
   Trace<H> trace{Codec<typename H::Config>::arbitrary(rng), {}};
   while (!rng.exhausted() && trace.ops.size() < max_ops) trace.ops.push_back(Codec<typename H::Op>::arbitrary(rng));
@@ -647,7 +817,7 @@ int fuzz_one(const std::uint8_t* data, std::size_t size, std::size_t max_ops) {
   }
   const Verdict v = judge<H, Impl>(trace);
   if (v.code != kPass) {
-    std::fprintf(stderr, "styx fuzz: %s at step %zu\n", v.code == kMismatch ? "divergence" : "oracle error", v.step);
+    std::fprintf(stderr, "styx fuzz: %s at step %zu\n", verdict_name(v.code), v.step);
     std::abort();
   }
   return 0;

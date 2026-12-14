@@ -27,10 +27,12 @@ struct Options {
   std::string spec;
   std::string impl;
   std::string type;
-  std::string backend = "prng";
+  std::string backend = "hybrid";
   std::string runs = "10000";
+  std::string fuzz_runs = "50000";
   std::string seed = "0";
   std::string max_ops = "64";
+  bool forbid_allocs = false;
   std::optional<std::string> work;
   std::optional<std::string> spec_root;
   std::vector<std::string> defines;
@@ -63,7 +65,7 @@ int run(const std::vector<std::string>& argv, const std::optional<std::string>& 
     if (std::find(override_keys.begin(), override_keys.end(), key) == override_keys.end()) env.push_back(*e);
   }
   env.push_back(nullptr);
-  posix_spawn_file_actions_t actions;
+  posix_spawn_file_actions_t actions{};
   posix_spawn_file_actions_init(&actions);
   if (cwd) {
 #if defined(__clang__)
@@ -333,10 +335,11 @@ int check(const Options& o) {
           "extern \"C\" int LLVMFuzzerTestOneInput(const std::uint8_t* data, std::size_t size) {\n" +
           "  return styx::check::fuzz_one<StyxHarness, StyxImpl>(data, size, " + o.max_ops + ");\n}\n" +
           "#else\nint main(int argc, char** argv) { return styx::check::main<StyxHarness, StyxImpl>(argc, argv); }\n#endif\n\n" +
-          "extern \"C\" const char* __asan_default_options() { return \"detect_leaks=0:alloc_dealloc_mismatch=0:exitcode=77\"; }\n" +
-          "extern \"C\" const char* __ubsan_default_options() { return \"halt_on_error=1:exitcode=78:print_stacktrace=1\"; }\n");
-  const std::vector<std::string> san{"-O1", "-g", "-fno-omit-frame-pointer", "-fno-sanitize-recover=all", "-DSTYX_SANITIZED",
-                                     "-D_LIBCPP_HARDENING_MODE=_LIBCPP_HARDENING_MODE_EXTENSIVE"};
+          "extern \"C\" const char* __asan_default_options() { return \"detect_leaks=0:alloc_dealloc_mismatch=0:abort_on_error=0:exitcode=77\"; }\n" +
+          "extern \"C\" const char* __ubsan_default_options() { return \"halt_on_error=1:abort_on_error=0:exitcode=78:print_stacktrace=1\"; }\n");
+  std::vector<std::string> san{"-O1", "-g", "-fno-omit-frame-pointer", "-fno-sanitize-recover=all", "-DSTYX_SANITIZED",
+                               "-D_LIBCPP_HARDENING_MODE=_LIBCPP_HARDENING_MODE_EXTENSIVE"};
+  if (o.forbid_allocs) san.emplace_back("-DSTYX_FORBID_ALLOCS");
   const std::vector<std::string> link{
       "-L" + oracle_dir.string(), "-lstyx_oracle_" + snake,
 #if defined(__APPLE__)
@@ -358,12 +361,7 @@ int check(const Options& o) {
   std::error_code ec;
   fs::remove(artifact, ec);
 
-  if (o.backend == "prng") {
-    rc = run({driver.string(), "--seed", o.seed, "--runs", o.runs, "--max-ops", o.max_ops, "--artifact", artifact.string()});
-    if ((rc == 77 || rc == 78 || rc == 79) && fs::exists(artifact)) {
-      static_cast<void>(run({driver.string(), "--shrink", artifact.string()}));
-    }
-  } else {
+  const auto run_libfuzzer_pass = [&](const std::string& fuzz_budget) -> int {
     const fs::path fuzzer = work / "fuzzer";
 #if defined(__APPLE__)
     std::vector<std::string> fbuild{STYX_CXX, driver_tu.string(), "-o", fuzzer.string(),
@@ -379,23 +377,33 @@ int check(const Options& o) {
     fbuild.insert(fbuild.end(), link.begin(), link.end());
     fbuild.insert(fbuild.end(), {"-Wl,--whole-archive", STYX_FUZZER_RT, "-Wl,--no-whole-archive", STYX_LIBSTDCXX});
 #endif
-    if (run(fbuild) != 0) {
-      gate(4, "differential fuzz", 1);
-      return kGateFailed;
-    }
+    if (run(fbuild) != 0) return kGateFailed;
     const fs::path corpus = work / "fuzz";
     fs::remove_all(corpus, ec);
     fs::create_directories(corpus);
-    rc = run({fuzzer.string(), "-runs=" + o.runs, "-seed=" + o.seed, "-max_len=4096",
-              "-artifact_prefix=" + corpus.string() + "/"});
-    if (rc != 0) {
+    int frc = run({fuzzer.string(), "-runs=" + fuzz_budget, "-seed=" + o.seed, "-max_len=4096",
+                   "-artifact_prefix=" + corpus.string() + "/"});
+    if (frc != 0) {
       const auto crash = first_crash(corpus);
       if (crash && run({fuzzer.string(), crash->string()}, std::nullopt, {"STYX_CONVERT_TO=" + artifact.string()}) == 0 &&
           fs::exists(artifact)) {
-        rc = run({driver.string(), "--shrink", artifact.string()});
+        frc = run({driver.string(), "--shrink", artifact.string()});
       }
-      if (rc == 0) rc = 1;
+      if (frc == 0) frc = 1;
     }
+    return frc;
+  };
+
+  if (o.backend == "prng" || o.backend == "hybrid") {
+    rc = run({driver.string(), "--seed", o.seed, "--runs", o.runs, "--max-ops", o.max_ops, "--artifact", artifact.string()});
+    if ((rc == 77 || rc == 78 || rc == 79) && fs::exists(artifact)) {
+      static_cast<void>(run({driver.string(), "--shrink", artifact.string()}));
+    }
+    if (rc == 0 && o.backend == "hybrid" && fs::exists(STYX_FUZZER_RT) && o.fuzz_runs != "0") {
+      rc = run_libfuzzer_pass(o.fuzz_runs);
+    }
+  } else {
+    rc = run_libfuzzer_pass(o.runs);
   }
   gate(4, "differential fuzz", rc);
   const fs::path minimal = artifact.string() + ".min";
@@ -414,9 +422,9 @@ int check(const Options& o) {
 
 int usage() {
   std::fprintf(stderr,
-               "usage: styx check <Spec.decl> --impl <header> --type <C++ type> [--backend prng|libfuzzer]\n"
-               "                  [--runs N] [--seed N] [--max-ops N] [--work DIR] [--spec-root DIR]\n"
-               "                  [-D NAME[=VALUE]]... [-I DIR]...\n");
+               "usage: styx check <Spec.decl> --impl <header> --type <C++ type> [--backend hybrid|prng|libfuzzer]\n"
+               "                  [--runs N] [--fuzz-runs N] [--seed N] [--max-ops N] [--forbid-allocs]\n"
+               "                  [--work DIR] [--spec-root DIR] [-D NAME[=VALUE]]... [-I DIR]...\n");
   return kUsage;
 }
 
@@ -429,16 +437,22 @@ int main(int argc, char** argv) try {
   o.spec = std::string(args[1]);
   for (std::size_t i = 2; i < args.size(); ++i) {
     const std::string_view a = args[i];
+    if (a == "--forbid-allocs") {
+      o.forbid_allocs = true;
+      continue;
+    }
     if (i + 1 >= args.size()) return usage();
     const std::string v(args[++i]);
     if (a == "--impl") {
       o.impl = v;
     } else if (a == "--type") {
       o.type = v;
-    } else if (a == "--backend" && (v == "prng" || v == "libfuzzer")) {
+    } else if (a == "--backend" && (v == "hybrid" || v == "prng" || v == "libfuzzer")) {
       o.backend = v;
     } else if (a == "--runs") {
       o.runs = v;
+    } else if (a == "--fuzz-runs") {
+      o.fuzz_runs = v;
     } else if (a == "--seed") {
       o.seed = v;
     } else if (a == "--max-ops") {
@@ -456,7 +470,7 @@ int main(int argc, char** argv) try {
     }
   }
   if (o.impl.empty() || o.type.empty() || !valid_spec_name(o.spec)) return usage();
-  for (const std::string& n : {o.runs, o.seed, o.max_ops}) {
+  for (const std::string& n : {o.runs, o.fuzz_runs, o.seed, o.max_ops}) {
     if (n.empty() || n.find_first_not_of("0123456789") != std::string::npos) return usage();
   }
   return check(o);

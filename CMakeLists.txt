@@ -25,7 +25,7 @@ file(GLOB_RECURSE STYX_LEAN_SRCS CONFIGURE_DEPENDS
   ${PROJECT_SOURCE_DIR}/Styx/*.lean ${PROJECT_SOURCE_DIR}/StyxTest/*.lean
   ${PROJECT_SOURCE_DIR}/StyxCodegen/*.lean ${PROJECT_SOURCE_DIR}/StyxCodegen/*.hpp)
 set(STYX_IR_DIR ${PROJECT_SOURCE_DIR}/.lake/build/ir)
-set(STYX_SPECS Styx.RingBuffer Styx.OrderBook Styx.Inbox Styx.Upstream.SpscQueue Styx.Upstream.LruCache)
+set(STYX_SPECS Styx.RingBuffer Styx.OrderBook Styx.Allocator Styx.Inbox Styx.Upstream.SpscQueue Styx.Upstream.LruCache)
 set(STYX_GEN_DIR ${CMAKE_BINARY_DIR}/gen)
 set(STYX_IR_C)
 foreach(mod IN ITEMS Styx Styx.Oracle Styx.Explain Styx.Ffi Styx.Lcg Styx.WireCodec Styx.Spec ${STYX_SPECS})
@@ -273,10 +273,28 @@ add_test(NAME m5_out_of_tree_mutant_shrinks COMMAND styx ${STYX_CHECK_OOT} -D TA
 set_tests_properties(m5_out_of_tree_check PROPERTIES PASS_REGULAR_EXPRESSION "styx gate 4/4 differential fuzz: ok")
 set_tests_properties(m5_out_of_tree_mutant_shrinks PROPERTIES
   PASS_REGULAR_EXPRESSION "styx shrink: exit 1, [0-9]+ ops -> shrunk to [1-2] op\\(s\\).*Op.add")
+set(STYX_CHECK_ALLOC check Styx.Allocator.spec --impl ${PROJECT_SOURCE_DIR}/cpp/allocator.hpp --type styx::allocator::Allocator)
+add_test(NAME m6_allocator_hybrid_forbid_allocs COMMAND styx ${STYX_CHECK_ALLOC} --forbid-allocs --runs 5000 --fuzz-runs 50000
+         --work ${CMAKE_BINARY_DIR}/m6/alloc)
+add_test(NAME m6_allocator_overlap_mutant COMMAND styx ${STYX_CHECK_ALLOC} -D STYX_ALLOC_OVERLAP_MUTANT --forbid-allocs --runs 5000 --fuzz-runs 50000
+         --work ${CMAKE_BINARY_DIR}/m6/overlap)
+add_test(NAME m6_allocator_invariant_mutant COMMAND styx ${STYX_CHECK_ALLOC} -D STYX_ALLOC_INV_MUTANT --forbid-allocs --runs 5000 --fuzz-runs 50000
+         --work ${CMAKE_BINARY_DIR}/m6/inv)
+add_test(NAME m6_allocator_heap_mutant COMMAND styx ${STYX_CHECK_ALLOC} -D STYX_ALLOC_HEAP_MUTANT --forbid-allocs --runs 5000 --fuzz-runs 50000
+         --work ${CMAKE_BINARY_DIR}/m6/heap)
+set_tests_properties(m6_allocator_hybrid_forbid_allocs PROPERTIES
+  PASS_REGULAR_EXPRESSION "styx gate 4/4 differential fuzz: ok")
+set_tests_properties(m6_allocator_overlap_mutant PROPERTIES
+  PASS_REGULAR_EXPRESSION "styx shrink: exit 1, [0-9]+ ops -> shrunk to [1-4] op\\(s\\).*REJECTED response")
+set_tests_properties(m6_allocator_invariant_mutant PROPERTIES
+  PASS_REGULAR_EXPRESSION "styx shrink: exit 4, [0-9]+ ops -> shrunk to [1-4] op\\(s\\)")
+set_tests_properties(m6_allocator_heap_mutant PROPERTIES
+  PASS_REGULAR_EXPRESSION "styx shrink: exit 5, [0-9]+ ops -> shrunk to 1 op\\(s\\)")
 set_tests_properties(m3_check_prng m3_check_prng_mutant_shrinks m3_check_ub_mutant_shrinks m3_check_throw_mutant_explains
   m3_check_libfuzzer m3_check_libfuzzer_mutant_shrinks m4_check_prng m4_check_libfuzzer
   m4_check_mutant_shrinks m5_check_prng m5_check_libfuzzer m5_check_mutant_shrinks m5_check_hardening_mutant_shrinks m5_out_of_tree_check
-  m5_out_of_tree_mutant_shrinks PROPERTIES RUN_SERIAL ON TIMEOUT 600)
+  m5_out_of_tree_mutant_shrinks m6_allocator_hybrid_forbid_allocs m6_allocator_overlap_mutant m6_allocator_invariant_mutant m6_allocator_heap_mutant
+  PROPERTIES RUN_SERIAL ON TIMEOUT 600)
 
 if(STYX_UPSTREAM)
   set(STYX_UPSTREAM_INC ${CMAKE_BINARY_DIR}/upstream/include)

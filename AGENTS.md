@@ -13,3 +13,4 @@
 - [x] **M3:** `styx check` CLI (PRNG + `libFuzzer` backends, ASan/UBSan `-fno-sanitize-recover=all`, 4-phase out-of-process shrinker).
 - [x] **M4:** Flagship `OrderBook` spec + C++23 implementation.
 - [x] **M5:** `String`/`ByteArray`/`List`/`Array` codecs with proved round-trip law, out-of-tree spec modules, `@[cpp_range]` config bounds.
+- [x] **M6:** `RelationalSpec` checker oracle (`Allocator`), default `hybrid` PRNG + `libFuzzer`, white-box `check_invariants()`, and `--forbid-allocs`.
