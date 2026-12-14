@@ -2,6 +2,7 @@ module
 
 public import Styx.Parser
 meta import Styx.Deriving
+meta import Styx.Parser
 
 @[expose] public section
 
@@ -31,6 +32,8 @@ def input : Op → List UInt8
 instance : SpecInput Op := ⟨input⟩
 
 def decode (s : List UInt8) : Outcome := .ok s []
+
+#guard decode (bytes "abc") == .ok (bytes "abc") []
 
 def spec := Parser.spec input { strict := decode }
 

@@ -369,9 +369,15 @@ template <class R>
   return static_cast<std::size_t>(rng.next_u64() % 5U);
 }
 
+inline thread_local bool g_shape_encoding = false;
+
 template <class T>
 struct Codec<std::vector<T>> {
   static void encode(std::vector<std::uint8_t>& out, const std::vector<T>& value) {
+    if (g_shape_encoding) {
+      out.push_back(value.empty() ? 0U : 1U);
+      return;
+    }
     std::size_t i = 0;
     while (value.size() - i >= kChunkMax) {
       Codec<std::uint32_t>::encode(out, kChunkMax);

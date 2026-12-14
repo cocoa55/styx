@@ -22,6 +22,7 @@ A parser spec built on `Styx/Parser.lean` supplies three parts:
 - `render`: builds a well-formed message from generated fields.
 - `dict` and `List Edit`: grammar-aware mutations. Each `Edit` inserts, replaces, deletes, or duplicates bytes at an `Anchor` (line start, line end, `:`, `;`, `=`, whitespace, digit) using a `Tok` (CR, LF, NUL, a dictionary word, a 20-digit number, and so on).
 - `Rules`: a strict reference decoder from RFC grammar, an optional lenient decoder, and `mayReject`. `Parser.spec` turns them into a `RelationalSpec` with the proofs done.
+- `#guard` golden examples copied from the RFC, so a wrong reference decoder fails at build time before it is used as an oracle.
 
 The adapter reports `Reply.result status payload rest` and can feed input in pieces with `styx::feed::pieces` from `cpp/styx_feed.hpp`. `examples/chunked/` is an RFC 9112 chunked decoder written this way.
 
@@ -38,7 +39,7 @@ Every `styx check` run executes four gates in order and stops at the first failu
 
 `styx check --impl-b <header>` runs two implementations of the same specification against each other, not just each against the Lean model. Both implementations see the same generated inputs. `styx` reports the first input where their responses differ, then replays that input through the Lean specification to say which implementation is correct.
 
-This finds version regressions and parser differences that checking against the model alone misses. A change that one version accepts and a later version rejects is hidden when each version is checked against the model, because the two versions share many quirks that both deviate on. Comparing the two versions directly shows only the inputs where they disagree, which is also how a front-end and back-end parser desynchronize. `--keep-going N` reports up to N distinct differences in one run instead of stopping at the first.
+This finds version regressions and parser differences that checking against the model alone misses. A change that one version accepts and a later version rejects is hidden when each version is checked against the model, because the two versions share many quirks that both deviate on. Comparing the two versions directly shows only the inputs where they disagree, which is also how a front-end and back-end parser desynchronize. Each difference is shrunk to a minimal trace. `--keep-going N` reports up to N differences in one run, one per class (the pair of response shapes at the first differing step). `--known DIR` skips classes and failures you have already triaged, for example a copy of an earlier `<work>/distinct/`.
 
 ## Evidence so far
 

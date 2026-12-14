@@ -16,6 +16,7 @@
 #include <algorithm>
 #include <charconv>
 #include <filesystem>
+#include <functional>
 #include <csignal>
 #include <cstddef>
 #include <cstdint>
@@ -627,16 +628,23 @@ inline std::vector<Bytes> g_known_ops;
 
 template <class H>
 void load_known_failures() {
-  const char* dir = std::getenv("STYX_KNOWN");
-  if (dir == nullptr) return;
-  std::error_code ec;
-  for (const auto& entry : std::filesystem::directory_iterator(dir, ec)) {
-    const std::string name = entry.path().filename().string();
-    if (!name.ends_with(".trace.min")) continue;
-    const auto bytes = read_file(entry.path().string());
-    if (!bytes) continue;
-    const auto trace = decode_trace<H>(*bytes);
-    if (trace) g_known_ops.push_back(*bytes);
+  const char* dirs = std::getenv("STYX_KNOWN");
+  if (dirs == nullptr) return;
+  const std::string_view all(dirs);
+  for (std::size_t start = 0; start <= all.size();) {
+    const std::size_t end = std::min(all.find(':', start), all.size());
+    const std::string dir(all.substr(start, end - start));
+    start = end + 1;
+    if (dir.empty()) continue;
+    std::error_code ec;
+    for (const auto& entry : std::filesystem::directory_iterator(dir, ec)) {
+      const std::string name = entry.path().filename().string();
+      if (!name.ends_with(".trace.min")) continue;
+      const auto bytes = read_file(entry.path().string());
+      if (!bytes) continue;
+      const auto trace = decode_trace<H>(*bytes);
+      if (trace) g_known_ops.push_back(*bytes);
+    }
   }
 }
 
@@ -645,6 +653,9 @@ class Shrinker {
  public:
   Shrinker(Trace<H> trace, int code, std::string scratch)
       : best_(std::move(trace)), code_(code), scratch_(std::move(scratch)) {}
+
+  Shrinker(Trace<H> trace, std::function<bool(const Trace<H>&)> keeps)
+      : best_(std::move(trace)), code_(kCrash), keeps_(std::move(keeps)) {}
 
   [[nodiscard]] const Trace<H>& run(std::size_t divergence) {
     phase_truncate(divergence);
@@ -664,6 +675,7 @@ class Shrinker {
  private:
   bool fails(const Trace<H>& t) {
     ++tried_;
+    if (keeps_) return keeps_(t);
     if (is_in_process_shrinkable(code_)) {
       return judge<H, Impl>(t).code == code_;
     }
@@ -803,6 +815,7 @@ class Shrinker {
   Trace<H> best_;
   int code_;
   std::string scratch_;
+  std::function<bool(const Trace<H>&)> keeps_;
   std::size_t tried_ = 0;
 };
 
@@ -868,19 +881,97 @@ int write_transcript(const std::string& trace_path, const std::string& out_path)
   return kPass;
 }
 
-template <class H, class Impl>
-std::uint64_t diff_hash(const Trace<H>& trace) {
-  std::uint64_t h = 1469598103934665603ULL;
-  const ImplRun r = run_impl_checked<H, Impl>(trace, [&](const Bytes& seg) {
-    for (const std::uint8_t b : seg) {
-      h ^= b;
-      h *= 1099511628211ULL;
-    }
-    h ^= 0xffULL;
+struct DiffKey {
+  std::uint64_t full = 1469598103934665603ULL;
+  std::uint64_t shape = 1469598103934665603ULL;
+};
+
+inline void fnv_mix(std::uint64_t& h, const Bytes& bytes) {
+  for (const std::uint8_t b : bytes) {
+    h ^= b;
     h *= 1099511628211ULL;
+  }
+  h ^= 0xffULL;
+  h *= 1099511628211ULL;
+}
+
+template <class H>
+[[nodiscard]] Bytes shape_of_step(const Bytes& seg) {
+  ByteCursor in(seg);
+  const auto resp = Codec<typename H::Response>::decode(in);
+  if (!resp) return seg;
+  const auto obs = Codec<typename H::Observable>::decode(in);
+  if (!obs || !in.at_end()) return seg;
+  Bytes out;
+  g_shape_encoding = true;
+  append(out, *resp);
+  append(out, *obs);
+  g_shape_encoding = false;
+  return out;
+}
+
+template <class H, class Impl>
+[[nodiscard]] std::vector<DiffKey> diff_steps(const Trace<H>& trace) {
+  std::vector<DiffKey> steps;
+  bool head = true;
+  const ImplRun r = run_impl_checked<H, Impl>(trace, [&](const Bytes& seg) {
+    DiffKey k;
+    fnv_mix(k.full, seg);
+    fnv_mix(k.shape, head ? seg : shape_of_step<H>(seg));
+    steps.push_back(k);
+    head = false;
   });
-  h ^= static_cast<std::uint64_t>(static_cast<unsigned>(r.fault)) * 2654435761ULL;
-  return h;
+  if (r.fault != 0) {
+    const std::uint64_t fault = static_cast<std::uint64_t>(static_cast<unsigned>(r.fault)) * 2654435761ULL;
+    steps.push_back(DiffKey{fault, fault});
+  }
+  return steps;
+}
+
+inline void put_steps(std::FILE* f, const std::vector<DiffKey>& steps, int verdict = kPass) {
+  std::vector<std::uint8_t> buf{static_cast<std::uint8_t>(verdict)};
+  const auto n = static_cast<std::uint32_t>(steps.size());
+  for (int b = 0; b < 4; ++b) buf.push_back(static_cast<std::uint8_t>(n >> (b * 8)));
+  for (const DiffKey& k : steps) {
+    for (int b = 0; b < 8; ++b) buf.push_back(static_cast<std::uint8_t>(k.full >> (b * 8)));
+    for (int b = 0; b < 8; ++b) buf.push_back(static_cast<std::uint8_t>(k.shape >> (b * 8)));
+  }
+  std::fwrite(buf.data(), 1, buf.size(), f);
+  std::fflush(f);
+}
+
+[[nodiscard]] inline std::optional<std::vector<DiffKey>> read_steps(const std::string& path) {
+  auto bytes = read_file(path);
+  if (!bytes || bytes->size() < 5) return std::nullopt;
+  bytes->erase(bytes->begin());
+  const auto u64_at = [&](std::size_t at) {
+    std::uint64_t v = 0;
+    for (std::size_t b = 8; b-- > 0;) v = (v << 8U) | (*bytes)[at + b];
+    return v;
+  };
+  std::uint32_t n = 0;
+  for (std::size_t b = 4; b-- > 0;) n = (n << 8U) | (*bytes)[b];
+  if (bytes->size() != 4 + std::size_t{n} * 16) return std::nullopt;
+  std::vector<DiffKey> steps;
+  for (std::size_t i = 0; i < n; ++i) steps.push_back(DiffKey{u64_at(4 + i * 16), u64_at(12 + i * 16)});
+  return steps;
+}
+
+struct DiffClass {
+  std::uint64_t a = 0;
+  std::uint64_t b = 0;
+  friend bool operator==(const DiffClass&, const DiffClass&) = default;
+};
+
+[[nodiscard]] inline std::optional<DiffClass> diff_class(const std::vector<DiffKey>& a, const std::vector<DiffKey>& b) {
+  const std::size_t n = std::max(a.size(), b.size());
+  for (std::size_t i = 0; i < n; ++i) {
+    const bool has_a = i < a.size();
+    const bool has_b = i < b.size();
+    if (has_a && has_b && a[i].full == b[i].full) continue;
+    return DiffClass{has_a ? a[i].shape : ~std::uint64_t{0}, has_b ? b[i].shape : ~std::uint64_t{1}};
+  }
+  return std::nullopt;
 }
 
 template <class H, class Impl>
@@ -891,13 +982,78 @@ int diff_record(std::uint64_t seed, std::uint64_t runs, std::uint64_t max_ops, c
   if (f == nullptr) return kUsage;
   for (std::uint64_t i = 0; i < runs; ++i) {
     const Trace<H> trace = arbitrary_trace<H>(rng, static_cast<std::size_t>(max_ops));
-    const std::uint64_t h = diff_hash<H, Impl>(trace);
-    std::uint8_t buf[8];
-    for (int b = 0; b < 8; ++b) buf[b] = static_cast<std::uint8_t>(h >> (b * 8));
-    std::fwrite(buf, 1, 8, f);
-    std::fflush(f);
+    const std::vector<DiffKey> steps = diff_steps<H, Impl>(trace);
+    put_steps(f, steps, judge<H, Impl>(trace).code);
   }
   std::fclose(f);
+  return kPass;
+}
+
+template <class H, class Impl>
+int diff_key_file(const std::string& trace_path, const std::string& out) {
+  install_alloc_hook_once();
+  const auto bytes = read_file(trace_path);
+  if (!bytes) return kUsage;
+  const auto trace = decode_trace<H>(*bytes);
+  if (!trace) return kUsage;
+  std::FILE* f = std::fopen(out.c_str(), "wb");
+  if (f == nullptr) return kUsage;
+  put_steps(f, diff_steps<H, Impl>(*trace));
+  std::fclose(f);
+  return kPass;
+}
+
+[[nodiscard]] inline std::optional<std::vector<DiffKey>> other_steps(const std::string& other,
+                                                                    const std::string& trace_path) {
+  const std::string out = trace_path + ".key";
+  std::remove(out.c_str());
+  posix_spawn_file_actions_t actions{};
+  posix_spawn_file_actions_init(&actions);
+  posix_spawn_file_actions_addopen(&actions, STDOUT_FILENO, "/dev/null", O_WRONLY, 0);
+  posix_spawn_file_actions_addopen(&actions, STDERR_FILENO, "/dev/null", O_WRONLY, 0);
+  std::string prog = other;
+  std::string flag = "--diff-key";
+  std::string arg = trace_path;
+  std::string dst = out;
+  std::vector<char*> argv{prog.data(), flag.data(), arg.data(), dst.data(), nullptr};
+  pid_t pid = 0;
+  const int rc = posix_spawn(&pid, prog.c_str(), &actions, nullptr, argv.data(), environ);
+  posix_spawn_file_actions_destroy(&actions);
+  if (rc != 0) return std::nullopt;
+  int status = 0;
+  if (waitpid(pid, &status, 0) != pid) return std::nullopt;
+  auto steps = read_steps(out);
+  std::remove(out.c_str());
+  return steps;
+}
+
+template <class H, class Impl>
+int diff_shrink(const std::string& trace_path, const std::string& other, const std::string& out) {
+  install_alloc_hook_once();
+  const auto bytes = read_file(trace_path);
+  if (!bytes) return kUsage;
+  const auto trace = decode_trace<H>(*bytes);
+  if (!trace) return kUsage;
+  const std::string scratch = out + ".candidate";
+  write_file(scratch, *bytes);
+  const auto b0 = other_steps(other, scratch);
+  const auto cls = b0 ? diff_class(diff_steps<H, Impl>(*trace), *b0) : std::nullopt;
+  if (!cls) {
+    std::fprintf(stderr, "styx diff shrink: the two implementations agree on this trace\n");
+    std::remove(scratch.c_str());
+    return kUsage;
+  }
+  Shrinker<H, Impl> shrinker(*trace, [&](const Trace<H>& t) {
+    const std::vector<DiffKey> a = diff_steps<H, Impl>(t);
+    write_file(scratch, encode_trace(t));
+    const auto b = other_steps(other, scratch);
+    return b && diff_class(a, *b) == cls;
+  });
+  const Trace<H>& best = shrinker.run(trace->ops.size());
+  write_file(out, encode_trace(best));
+  std::remove(scratch.c_str());
+  std::printf("styx diff shrink: %zu ops -> shrunk to %zu op(s) after %zu candidates\n", trace->ops.size(),
+              best.ops.size(), shrinker.candidates());
   return kPass;
 }
 
@@ -923,9 +1079,24 @@ int main(int argc, char** argv) {
   std::uint64_t diff_p0 = 0;
   std::uint64_t diff_p1 = 0;
   std::string diff_file;
+  std::string diff_trace;
+  std::string diff_other;
   for (std::size_t i = 0; i < args.size(); ++i) {
     const std::string_view a = args[i];
     const bool has_value = i + 1 < args.size();
+    if ((a == "--diff-key" || a == "--diff-shrink") && i + 2 < args.size()) {
+      diff_mode = a == "--diff-key" ? 3 : 4;
+      diff_trace = std::string(args[i + 1]);
+      diff_file = std::string(args[i + 2]);
+      if (diff_mode == 4) {
+        if (i + 3 >= args.size()) return kUsage;
+        diff_other = diff_file;
+        diff_file = std::string(args[i + 3]);
+        ++i;
+      }
+      i += 2;
+      continue;
+    }
     if ((a == "--diff-record" || a == "--diff-dump") && i + 3 < args.size()) {
       diff_mode = a == "--diff-record" ? 1 : 2;
       const auto p0 = parse_u64(args[i + 1]);
@@ -960,6 +1131,8 @@ int main(int argc, char** argv) {
 #endif
   install_crash_handlers();
   if (diff_mode == 1) return diff_record<H, Impl>(diff_p0, diff_p1, max_ops, diff_file);
+  if (diff_mode == 3) return diff_key_file<H, Impl>(diff_trace, diff_file);
+  if (diff_mode == 4) return diff_shrink<H, Impl>(diff_trace, diff_other, diff_file);
   if (diff_mode == 2) return diff_dump<H>(diff_p0, diff_p1, max_ops, diff_file);
   if (replay_path) g_artifact.clear();
   if (replay_path && transcript_path) return write_transcript<H, Impl>(*replay_path, *transcript_path);

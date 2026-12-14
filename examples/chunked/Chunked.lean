@@ -2,6 +2,7 @@ module
 
 public import Styx.Parser
 meta import Styx.Deriving
+meta import Styx.Parser
 
 @[expose] public section
 
@@ -96,6 +97,13 @@ def chunks : Nat → List UInt8 → List UInt8 → Outcome
         | .bad => .bad
 
 def decode (s : List UInt8) : Outcome := chunks (s.length + 1) s []
+
+#guard decode (bytes "4\r\nWiki\r\n5\r\npedia\r\n0\r\n\r\n") == .ok (bytes "Wikipedia") []
+#guard decode (bytes "1;a=b;c=\"d e\"\r\nx\r\n0\r\nX-A: 1\r\n\r\nrest") == .ok (bytes "x") (bytes "rest")
+#guard decode (bytes "0\r\n\r\n") == .ok [] []
+#guard decode (bytes "1\r\nx\n0\r\n\r\n") == .bad
+#guard decode (bytes "1 \r\nx\r\n0\r\n\r\n") == .bad
+#guard decode (bytes "4\r\nWi") == .incomplete
 
 def spec := Parser.spec input { strict := decode }
 
