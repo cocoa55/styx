@@ -15,6 +15,7 @@
 
 #include <algorithm>
 #include <charconv>
+#include <csignal>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -48,7 +49,34 @@ inline constexpr int kOracleError = 2;
 inline constexpr int kInvariantFailed = 4;
 inline constexpr int kAllocForbidden = 5;
 inline constexpr int kCrash = 79;
+inline constexpr int kOracleCrash = 80;
 inline constexpr int kUsage = 64;
+
+inline volatile std::sig_atomic_t g_in_oracle = 0;
+
+struct OracleScope {
+  OracleScope() noexcept { g_in_oracle = 1; }
+  OracleScope(const OracleScope&) = delete;
+  OracleScope& operator=(const OracleScope&) = delete;
+  ~OracleScope() { g_in_oracle = 0; }
+};
+
+inline bool install_signal_stack() {
+  static std::vector<char> alt(std::size_t{1} << 20U);
+  stack_t ss{};
+  ss.ss_sp = alt.data();
+  ss.ss_size = alt.size();
+  return sigaltstack(&ss, nullptr) == 0;
+}
+
+inline void oracle_runtime_init() {
+  {
+    const OracleScope scope;
+    styx_oracle_runtime_init();
+  }
+  static const bool installed = install_signal_stack();
+  static_cast<void>(installed);
+}
 
 inline int g_alloc_guard_depth = 0;
 inline std::uint64_t g_forbidden_allocs = 0;
@@ -98,6 +126,7 @@ template <class Impl>
     case kInvariantFailed: return "white-box invariant violation";
     case kAllocForbidden: return "forbidden hot-path allocation";
     case kOracleError: return "oracle error";
+    case kOracleCrash: return "Lean oracle crash";
     default: return "failure";
   }
 }
@@ -293,10 +322,14 @@ class OracleHandle {
   OracleHandle(const OracleHandle&) = delete;
   OracleHandle& operator=(const OracleHandle&) = delete;
   ~OracleHandle() {
-    if (live_) styx_oracle_free(handle_);
+    if (live_) {
+      const OracleScope scope;
+      styx_oracle_free(handle_);
+    }
   }
 
   std::int32_t init(const Bytes& cfg) {
+    const OracleScope scope;
     const std::int32_t status = styx_oracle_init(cfg.data(), cfg.size(), &handle_);
     live_ = status == STYX_OK || status == STYX_INIT_REJECTED;
     return status;
@@ -318,7 +351,11 @@ class OracleHandle {
     Bytes buf(64);
     for (;;) {
       std::size_t len = buf.size();
-      const std::int32_t status = f(buf.data(), &len);
+      std::int32_t status = 0;
+      {
+        const OracleScope scope;
+        status = f(buf.data(), &len);
+      }
       if (status == STYX_ERR_BUF_TOO_SMALL && len > buf.size()) {
         buf.resize(len);
         continue;
@@ -334,7 +371,7 @@ class OracleHandle {
 
 template <class H>
 [[nodiscard]] std::optional<Segments> run_oracle(const Trace<H>& trace) {
-  styx_oracle_runtime_init();
+  oracle_runtime_init();
   Segments segs;
   OracleHandle oracle;
   Bytes cfg;
@@ -387,11 +424,34 @@ inline void dump_current() {
   ::close(fd);
 }
 
-inline void on_abort(int sig) {
-  static_cast<void>(sig);
+inline void write_stderr(std::string_view msg) noexcept {
+  std::size_t off = 0;
+  while (off < msg.size()) {
+    const ssize_t n = ::write(STDERR_FILENO, msg.data() + off, msg.size() - off);
+    if (n <= 0) return;
+    off += static_cast<std::size_t>(n);
+  }
+}
+
+[[noreturn]] inline void crash_exit() {
   dump_current();
+  if (g_in_oracle != 0) {
+    write_stderr("styx: the Lean oracle crashed (a spec bug, such as unbounded recursion; not the implementation)\n");
+    ::_exit(kOracleCrash);
+  }
   ::_exit(kCrash);
 }
+
+inline void on_sanitizer_death() {
+  if (g_in_oracle != 0) crash_exit();
+  dump_current();
+}
+
+inline void on_abort(int sig) {
+  static_cast<void>(sig);
+  crash_exit();
+}
+
 
 inline void on_terminate() {
   if (const std::exception_ptr ep = std::current_exception()) {
@@ -408,8 +468,7 @@ inline void on_terminate() {
   } else {
     std::fprintf(stderr, "styx: std::terminate called\n");
   }
-  dump_current();
-  ::_exit(kCrash);
+  crash_exit();
 }
 
 inline void install_crash_handlers() {
@@ -424,7 +483,7 @@ inline void install_crash_handlers() {
 
 template <class H, class Impl>
 [[nodiscard]] Verdict judge_relational(const Trace<H>& trace) {
-  styx_oracle_runtime_init();
+  oracle_runtime_init();
   OracleHandle oracle;
   Bytes cfg;
   append(cfg, trace.config);
@@ -775,7 +834,7 @@ int main(int argc, char** argv) {
     }
   }
 #if defined(STYX_SANITIZED)
-  __sanitizer_set_death_callback(dump_current);
+  __sanitizer_set_death_callback(on_sanitizer_death);
 #endif
   install_crash_handlers();
   if (replay_path) g_artifact.clear();
