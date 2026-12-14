@@ -21,6 +21,11 @@ def intBounds? : Name → Option (Int × Int)
   | ``Int64 => some (-(2 ^ 63), 2 ^ 63 - 1)
   | _ => none
 
+def seqNames : List Name := [``List, ``Array, ``ByteArray]
+
+def bounds? (ty : Name) : Option (Int × Int) :=
+  if seqNames.contains ty then some (0, 2 ^ 32 - 1) else intBounds? ty
+
 private def signedNum (neg num : Syntax) : Option Int := do
   let n ← num.isNatLit?
   return if neg.getNumArgs > 0 then -(n : Int) else n
@@ -30,19 +35,19 @@ private def fieldType (decl : Name) : MetaM Name := do
     | throwError "cpp_range: `{decl}` is not a structure field"
   let ty ← forallTelescopeReducing (← getConstInfo decl).type fun _ r => instantiateMVars r
   unless info.numParams == 0 do throwError "cpp_range: `{decl}` belongs to a structure with parameters"
-  match ty.constName? with
-  | some n => if (intBounds? n).isSome then return n else throwError "cpp_range: `{decl}` has type `{ty}`, not a fixed-width integer"
-  | none => throwError "cpp_range: `{decl}` has type `{ty}`, not a fixed-width integer"
+  match ty.getAppFn.constName? with
+  | some n => if (bounds? n).isSome then return n else throwError "cpp_range: `{decl}` has type `{ty}`, not a fixed-width integer or a List/Array/ByteArray"
+  | none => throwError "cpp_range: `{decl}` has type `{ty}`, not a fixed-width integer or a List/Array/ByteArray"
 
 initialize cppRangeAttr : ParametricAttribute (Int × Int) ←
   registerParametricAttribute {
     name := `cppRange
-    descr := "bounds the values the C++ fuzzer generates for a fixed-width integer structure field"
+    descr := "bounds the values of a fixed-width integer structure field, or the length of a List/Array/ByteArray field, that the C++ fuzzer generates"
     getParam := fun decl stx => do
       let (some lo, some hi) := (signedNum stx[2] stx[3], signedNum stx[5] stx[6])
         | throwError "cpp_range: expected `cpp_range(min, max)`"
       let ty ← (fieldType decl).run'
-      let some (tmin, tmax) := intBounds? ty | throwError "cpp_range: unsupported type"
+      let some (tmin, tmax) := bounds? ty | throwError "cpp_range: unsupported type"
       unless lo ≤ hi do throwError "cpp_range: min {lo} is greater than max {hi}"
       unless tmin ≤ lo && hi ≤ tmax do throwError "cpp_range: [{lo}, {hi}] is outside the range of `{ty}`"
       return (lo, hi)

@@ -241,6 +241,12 @@ def emitCodec (ns : String) (t : UserType) : M String := do
         let (rlo, rhi) := ranges[i]!.getD (0, 0)
         if rlo != tmin then oks := oks.push s!"value.{f} >= {lo}"
         if rhi != tmax then oks := oks.push s!"value.{f} <= {hi}"
+      | some (lo, hi), none =>
+        if ty.getAppFn.constName?.any Styx.Range.seqNames.contains then
+          arbs := arbs.push s!"arbitrary_sized<{cq}>(rng, {lo}U, {hi}U)"
+          if lo != 0 then oks := oks.push s!"value.{f}.size() >= {lo}U"
+          if hi != 2 ^ 32 - 1 then oks := oks.push s!"value.{f}.size() <= {hi}U"
+        else arbs := arbs.push s!"Codec<{cq}>::arbitrary(rng)"
       | _, _ => arbs := arbs.push s!"Codec<{cq}>::arbitrary(rng)"
     let encBody := if fields.isEmpty then "    static_cast<void>(out);\n    static_cast<void>(value);\n" else enc
     let decBody := if fields.isEmpty then "    static_cast<void>(in);\n" else dec
@@ -303,7 +309,13 @@ def zipSamples (fieldSamples : Array (Array (Expr × String))) : Array (Array (E
     out := out.push row
   return out
 
-partial def samples (ns : String) (ty : Expr) : M (Array (Expr × String)) := do
+def lengthSamples (lo hi : Int) : List Nat :=
+  [lo, min hi (lo + 1), min hi (lo + 3)].eraseDups.map Int.toNat
+
+def patternBytes (k : Nat) : List UInt8 :=
+  (List.range k).map fun i => UInt8.ofNat ((i * 37 + k * 11 + 0x7f) % 256)
+
+partial def samples (ns : String) (ty : Expr) (lens : Option (List Nat) := none) : M (Array (Expr × String)) := do
   let ty ← instantiateMVars ty
   let fn := ty.getAppFn
   let args := ty.getAppArgs
@@ -316,7 +328,10 @@ partial def samples (ns : String) (ty : Expr) : M (Array (Expr × String)) := do
     if n == ``Unit then return #[(mkConst ``Unit.unit, "std::monostate{}")]
     if n == ``String then return stringSamples.toArray.map fun str => (mkStrLit str, cppString str)
     if n == ``ByteArray then
-      return ← byteSamples.toArray.mapM fun bs => do
+      let bss := match lens with
+        | some ks => ks.map patternBytes
+        | none => byteSamples
+      return ← bss.toArray.mapM fun bs => do
         return (← byteArrayExpr bs, s!"{cty}\{{", ".intercalate (bs.map (s!"std::uint8_t\{{·.toNat}}"))}}")
     let st ← get
     let some t := st.order.find? (·.name == n) | throwError "styx-codegen: unknown type `{n}`"
@@ -327,7 +342,10 @@ partial def samples (ns : String) (ty : Expr) : M (Array (Expr × String)) := do
       let mut fss := #[]
       for i in [0:fields.size] do
         let fty := fields[i]!.2
-        let all ← samples ns fty
+        let isSeq := fty.getAppFn.constName?.any Styx.Range.seqNames.contains
+        let all ← match ranges[i]?.join with
+          | some (lo, hi) => if isSeq then samples ns fty (some (lengthSamples lo hi)) else samples ns fty
+          | none => samples ns fty
         fss := fss.push <| match ranges[i]?.join, fty.constName?.bind intWidth? with
           | some (lo, hi), some (signed, w) =>
             ([lo, hi, min hi (lo + 1), (lo + hi) / 2].eraseDups.toArray.map fun v =>
@@ -352,7 +370,7 @@ partial def samples (ns : String) (ty : Expr) : M (Array (Expr × String)) := do
     let inner ← samples ns args[0]!
     let pick := fun (k : Nat) => (List.range k).map fun i => inner[(i * 7 + k) % inner.size]!
     let mut out := #[]
-    for k in [0, 1, 3] do
+    for k in lens.getD [0, 1, 3] do
       let items := pick k
       let lit ← mkListLit args[0]! (items.map (·.1))
       let e := if fn.isConstOf ``Array then mkApp2 (mkConst ``List.toArray [0]) args[0]! lit else lit

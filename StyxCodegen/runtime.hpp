@@ -347,6 +347,15 @@ struct Codec<std::vector<T>> {
   }
 };
 
+template <class V, class R>
+[[nodiscard]] V arbitrary_sized(R& rng, std::uint32_t lo, std::uint32_t hi) {
+  const std::size_t n = arbitrary_in<std::uint32_t>(rng, lo, hi);
+  V items;
+  items.reserve(n);
+  for (std::size_t i = 0; i < n; ++i) items.push_back(Codec<typename V::value_type>::arbitrary(rng));
+  return items;
+}
+
 [[nodiscard]] inline bool valid_utf8(const std::vector<std::uint8_t>& bytes) noexcept {
   std::size_t i = 0;
   while (i < bytes.size()) {
