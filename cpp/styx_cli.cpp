@@ -15,6 +15,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 extern "C" char** environ;
@@ -695,9 +696,44 @@ int check(const Options& o) {
   return rc;
 }
 
+std::string replace_all(std::string text, std::string_view from, std::string_view to) {
+  for (std::size_t at = text.find(from); at != std::string::npos; at = text.find(from, at + to.size())) {
+    text.replace(at, from.size(), to);
+  }
+  return text;
+}
+
+int scaffold(std::string_view kind, const std::string& name, const fs::path& dir) {
+  const bool ok_name = !name.empty() && std::isupper(static_cast<unsigned char>(name.front())) != 0 &&
+                       std::ranges::all_of(name, [](char c) { return std::isalnum(static_cast<unsigned char>(c)) != 0; });
+  if (!ok_name) {
+    std::fprintf(stderr, "styx new: name must match [A-Z][A-Za-z0-9]*\n");
+    return kUsage;
+  }
+  const std::string snake = snake_name(name + ".spec");
+  const fs::path templates = fs::path(STYX_SOURCE_DIR) / "templates" / std::string(kind);
+  const fs::path lean_out = dir / (name + ".lean");
+  const fs::path hpp_out = dir / (snake + ".hpp");
+  for (const fs::path& p : {lean_out, hpp_out}) {
+    if (fs::exists(p)) {
+      std::fprintf(stderr, "styx new: %s already exists\n", p.c_str());
+      return kUsage;
+    }
+  }
+  fs::create_directories(dir);
+  for (const auto& [src, dst] : {std::pair{templates / "Name.lean", lean_out}, std::pair{templates / "name.hpp", hpp_out}}) {
+    if (!fs::exists(src)) throw std::runtime_error("missing template " + src.string());
+    write_text_if_changed(dst, replace_all(replace_all(read_text(src), "@Name@", name), "@name@", snake));
+  }
+  std::printf("styx new: wrote %s and %s\nnext: styx check %s.spec --spec-root %s --impl %s --type %s_adapter::Adapter\n",
+              lean_out.c_str(), hpp_out.c_str(), name.c_str(), dir.c_str(), hpp_out.c_str(), snake.c_str());
+  return 0;
+}
+
 int usage() {
   std::fprintf(stderr,
-               "usage: styx check <Spec.decl> --impl <header> --type <C++ type> [--backend hybrid|prng|libfuzzer]\n"
+               "usage: styx new parser|machine <Name> [--dir DIR]\n"
+               "       styx check <Spec.decl> --impl <header> --type <C++ type> [--backend hybrid|prng|libfuzzer]\n"
                "                  [--runs N] [--fuzz-runs N] [--seed N] [--max-ops N] [--keep-going N] [--forbid-allocs]\n"
                "                  [--work DIR] [--spec-root DIR] [-D NAME[=VALUE]]... [-I DIR]...\n"
                "                  [--link FILE|FLAG]...\n"
@@ -709,6 +745,11 @@ int usage() {
 
 int main(int argc, char** argv) try {
   const std::vector<std::string_view> args(argv + 1, argv + argc);
+  if (args.size() >= 3 && args[0] == "new" && (args[1] == "parser" || args[1] == "machine")) {
+    if (args.size() == 3) return scaffold(args[1], std::string(args[2]), fs::path("."));
+    if (args.size() == 5 && args[3] == "--dir") return scaffold(args[1], std::string(args[2]), fs::path(args[4]));
+    return usage();
+  }
   if (args.size() < 2 || args[0] != "check") return usage();
   Options o;
   o.spec = std::string(args[1]);

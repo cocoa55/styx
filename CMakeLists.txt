@@ -28,7 +28,7 @@ set(STYX_IR_DIR ${PROJECT_SOURCE_DIR}/.lake/build/ir)
 set(STYX_SPECS Styx.RingBuffer Styx.OrderBook Styx.Allocator Styx.Inbox Styx.Upstream.SpscQueue Styx.Upstream.LruCache)
 set(STYX_GEN_DIR ${CMAKE_BINARY_DIR}/gen)
 set(STYX_IR_C)
-foreach(mod IN ITEMS Styx Styx.Oracle Styx.Explain Styx.Ffi Styx.Lcg Styx.WireCodec Styx.Spec Styx.Stream ${STYX_SPECS})
+foreach(mod IN ITEMS Styx Styx.Oracle Styx.Explain Styx.Ffi Styx.Lcg Styx.WireCodec Styx.Spec Styx.Stream Styx.Parser ${STYX_SPECS})
   string(REPLACE "." "/" path ${mod})
   list(APPEND STYX_IR_C ${STYX_IR_DIR}/${path}.c)
 endforeach()
@@ -361,10 +361,29 @@ set_tests_properties(m6_allocator_invariant_mutant PROPERTIES
   PASS_REGULAR_EXPRESSION "styx shrink: exit 4, [0-9]+ ops -> shrunk to [1-4] op\\(s\\)")
 set_tests_properties(m6_allocator_heap_mutant PROPERTIES
   PASS_REGULAR_EXPRESSION "styx shrink: exit 5, [0-9]+ ops -> shrunk to 1 op\\(s\\)")
+set(STYX_CHECK_CHUNKED check Chunked.spec --spec-root ${PROJECT_SOURCE_DIR}/examples/chunked
+    --impl ${PROJECT_SOURCE_DIR}/examples/chunked/chunked.hpp --type chunked_example::Decoder)
+add_test(NAME kit_parser_check COMMAND styx ${STYX_CHECK_CHUNKED} --runs 5000 --work ${CMAKE_BINARY_DIR}/kit/chunked)
+add_test(NAME kit_parser_bare_lf_mutant COMMAND styx ${STYX_CHECK_CHUNKED} -D CHUNKED_BARE_LF_MUTANT --runs 5000
+         --work ${CMAKE_BINARY_DIR}/kit/bare_lf)
+add_test(NAME kit_parser_ctl_mutant COMMAND styx ${STYX_CHECK_CHUNKED} -D CHUNKED_CTL_MUTANT --runs 5000
+         --work ${CMAKE_BINARY_DIR}/kit/ctl)
+set_tests_properties(kit_parser_check PROPERTIES PASS_REGULAR_EXPRESSION "styx gate 4/4 differential fuzz: ok")
+set_tests_properties(kit_parser_bare_lf_mutant PROPERTIES
+  PASS_REGULAR_EXPRESSION "shrunk to 1 op\\(s\\).*Op.decode.*\n      input \"[^\n]*\".*<-- diverges")
+set_tests_properties(kit_parser_ctl_mutant PROPERTIES
+  PASS_REGULAR_EXPRESSION "shrunk to 1 op\\(s\\).*\n      input \"[^\n]*\\\\x00[^\n]*\".*<-- diverges")
+foreach(kind IN ITEMS parser machine)
+  set(dir ${CMAKE_BINARY_DIR}/kit/new_${kind})
+  add_test(NAME kit_new_${kind}_checks COMMAND sh -c
+           "rm -rf ${dir} && $<TARGET_FILE:styx> new ${kind} Scaffold${kind} --dir ${dir} && $<TARGET_FILE:styx> check Scaffold${kind}.spec --spec-root ${dir} --impl ${dir}/scaffold${kind}.hpp --type scaffold${kind}_adapter::Adapter --runs 1000 --work ${dir}/work")
+  set_tests_properties(kit_new_${kind}_checks PROPERTIES PASS_REGULAR_EXPRESSION "styx gate 4/4 differential fuzz: ok")
+endforeach()
 set_tests_properties(m3_check_prng m3_check_prng_mutant_shrinks m3_check_ub_mutant_shrinks m3_check_throw_mutant_explains
   m3_check_libfuzzer m3_check_libfuzzer_mutant_shrinks m4_check_prng m4_check_libfuzzer
   m4_check_mutant_shrinks m5_check_prng m5_check_libfuzzer m5_check_mutant_shrinks m5_check_hardening_mutant_shrinks m5_out_of_tree_check m5_out_of_tree_link_check
   m5_out_of_tree_mutant_shrinks m6_allocator_hybrid_forbid_allocs m6_allocator_overlap_mutant m6_allocator_invariant_mutant m6_allocator_heap_mutant
+  kit_parser_check kit_parser_bare_lf_mutant kit_parser_ctl_mutant kit_new_parser_checks kit_new_machine_checks
   PROPERTIES RUN_SERIAL ON TIMEOUT 600)
 
 if(STYX_UPSTREAM)
