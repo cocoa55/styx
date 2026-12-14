@@ -479,7 +479,8 @@ int run_diff(const Options& o, const fs::path& gen, const std::string& snake, co
 
   const fs::path rec_a = work / "a.rec";
   const fs::path rec_b = work / "b.rec";
-  static_cast<void>(run({da->string(), "--max-ops", o.max_ops, "--diff-record", o.seed, o.runs, rec_a.string()}));
+  static_cast<void>(
+      run({da->string(), "--max-ops", o.max_ops, "--diff-judge", "--diff-record", o.seed, o.runs, rec_a.string()}));
   static_cast<void>(run({db->string(), "--max-ops", o.max_ops, "--diff-record", o.seed, o.runs, rec_b.string()}));
   const auto ra = parse_steps(read_text(rec_a));
   const auto rb = parse_steps(read_text(rec_b));
@@ -509,24 +510,31 @@ int run_diff(const Options& o, const fs::path& gen, const std::string& snake, co
   std::uint64_t first_shared = 0;
   for (std::uint64_t i = 0; i < runs; ++i) {
     static const Recorded none;
-    const Recorded& a = i < ra.size() ? ra[i] : none;
-    const Recorded& b = i < rb.size() ? rb[i] : none;
-    const auto cls = first_difference(a.steps, b.steps);
+    const bool short_a = i >= ra.size();
+    const bool short_b = i >= rb.size();
+    const Recorded& a = short_a ? none : ra[i];
+    const Recorded& b = short_b ? none : rb[i];
+    auto cls = first_difference(a.steps, b.steps);
+    if (short_a && short_b) cls = "end/end";
     if (!cls) {
-      if (a.verdict != 0 && i < ra.size() && i < rb.size()) {
+      if (a.verdict == 1) {
         ++shared;
         if (shared == 1) first_shared = i;
       }
       continue;
     }
-    if (diverging.size() >= o.keep_going) continue;
     const auto hit = std::find(seen_classes.begin(), seen_classes.end(), *cls);
     if (hit != seen_classes.end()) {
       if (hit < seen_classes.begin() + static_cast<std::ptrdiff_t>(known_classes)) ++skipped;
-      continue;
+    } else if (diverging.size() < o.keep_going) {
+      seen_classes.push_back(*cls);
+      diverging.push_back(i);
     }
-    seen_classes.push_back(*cls);
-    diverging.push_back(i);
+    if (short_a && short_b) {
+      std::printf("styx: both recordings stopped at trace %llu, so later traces were not compared\n",
+                  static_cast<unsigned long long>(i));
+      break;
+    }
   }
   if (skipped > 0) std::printf("styx: %llu traces hit known divergence classes\n", static_cast<unsigned long long>(skipped));
   if (shared > 0) {

@@ -17,7 +17,7 @@ You can attach `@[cpp_range(lo, hi)]` from `Styx/Range.lean` to structure fields
 
 `styx new parser <Name> --dir DIR` and `styx new machine <Name> --dir DIR` write a spec and an adapter that pass `styx check` as written. Replace the placeholder model and adapter body with the real ones.
 
-A parser spec built on `Styx/Parser.lean` supplies three parts:
+A parser spec built on `Styx/Parser.lean` supplies these parts:
 
 - `render`: builds a well-formed message from generated fields.
 - `dict` and `List Edit`: grammar-aware mutations. Each `Edit` inserts, replaces, deletes, or duplicates bytes at an `Anchor` (line start, line end, `:`, `;`, `=`, whitespace, digit) using a `Tok` (CR, LF, NUL, a dictionary word, a 20-digit number, and so on).

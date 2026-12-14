@@ -190,7 +190,7 @@ def Rules.allows (r : Rules) (input : List UInt8) (got : Outcome) : Bool :=
   match got with
   | .ok _ _ => got == s || got == l
   | .bad => s == .bad || l == .bad || r.mayReject
-  | .incomplete => s == .incomplete || l == .incomplete || l == .bad
+  | .incomplete => s == .incomplete || l == .incomplete
 
 def check {Op : Type} (input : Op → List UInt8) (r : Rules) (n : Nat) (op : Op) (reply : Reply) : Option Nat :=
   if r.allows (input op) reply.outcome then some (n + 1) else none

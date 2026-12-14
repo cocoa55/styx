@@ -32,7 +32,8 @@ def loose (s : List UInt8) : Outcome := if s == bytes "ok" || s == bytes "OK" th
 #guard !({ strict := exact } : Rules).allows (bytes "OK") (.ok (bytes "OK") [])
 #guard ({ strict := exact, lenient := loose } : Rules).allows (bytes "OK") (.ok (bytes "OK") [])
 #guard ({ strict := exact, lenient := loose } : Rules).allows (bytes "OK") .bad
-#guard ({ strict := exact } : Rules).allows (bytes "zz") .incomplete
+#guard !({ strict := exact } : Rules).allows (bytes "zz") .incomplete
+#guard ({ strict := fun _ => .incomplete } : Rules).allows (bytes "zz") .incomplete
 #guard !({ strict := fun s => .ok s [] } : Rules).allows (bytes "zz") .incomplete
 
 end StyxTest.Parser
