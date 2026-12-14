@@ -211,7 +211,9 @@ int build_external(const Options& o, const fs::path& spec_root, const std::strin
   const fs::path gen_contract = gen / (snake + "_contract.hpp");
   const fs::path gen_harness = gen / (snake + "_harness.hpp");
   std::error_code ec;
-  const auto ir_newest = newest(ir_files);
+  std::vector<std::string> gen_inputs = ir_files;
+  gen_inputs.push_back((fs::path(STYX_SOURCE_DIR) / ".lake" / "build" / "bin" / "styx-codegen").string());
+  const auto ir_newest = newest(gen_inputs);
   const auto contract_time = fs::last_write_time(gen_contract, ec);
   const bool contract_fresh = !ec && contract_time > ir_newest;
   const auto harness_time = fs::last_write_time(gen_harness, ec);

@@ -617,6 +617,7 @@ class Shrinker {
       const Bytes before = encode_trace(best_);
       phase_config();
       phase_ddmin();
+      phase_structure();
       phase_payloads();
       if (encode_trace(best_) == before) break;
     }
@@ -722,6 +723,35 @@ class Shrinker {
       Trace<H> t = best_;
       t.ops.clear();
       static_cast<void>(accept(t));
+    }
+  }
+
+  template <class T, class Rebuild>
+  void shrink_structure(T value, Rebuild rebuild) {
+    for (bool improved = true; improved;) {
+      improved = false;
+      for (auto&& c : Candidates<T>::of(value)) {
+        if (Ranges<T>::ok(c) && rebuild(c)) {
+          value = c;
+          improved = true;
+          break;
+        }
+      }
+    }
+  }
+
+  void phase_structure() {
+    shrink_structure(best_.config, [this](const typename H::Config& c) {
+      Trace<H> t = best_;
+      t.config = c;
+      return accept(t);
+    });
+    for (std::size_t i = 0; i < best_.ops.size(); ++i) {
+      shrink_structure(best_.ops[i], [this, i](const typename H::Op& op) {
+        Trace<H> t = best_;
+        t.ops[i] = op;
+        return accept(t);
+      });
     }
   }
 

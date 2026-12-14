@@ -226,6 +226,7 @@ def emitCodec (ns : String) (t : UserType) : M String := do
     let mut vals := #[]
     let mut arbs := #[]
     let mut oks := #[]
+    let mut cands := ""
     for i in [0:fields.size] do
       let (f, ty) := fields[i]!
       let cty ← cppType ty
@@ -234,6 +235,7 @@ def emitCodec (ns : String) (t : UserType) : M String := do
       dec := dec ++ s!"    auto {f}_ = Codec<{cq}>::decode(in);\n    if (!{f}_) return std::nullopt;\n"
       vals := vals.push s!"*{f}_"
       oks := oks.push s!"Ranges<{cq}>::ok(value.{f})"
+      cands := cands ++ s!"    for (auto&& c : Candidates<{cq}>::of(value.{f})) \{\n      {qn} v = value;\n      v.{f} = c;\n      out.push_back(v);\n    }\n"
       match ranges[i]?.join, ranges[i]?.join.bind fun (lo, hi) => do return (← intLiteralOf ty lo, ← intLiteralOf ty hi) with
       | some _, some (lo, hi) =>
         arbs := arbs.push s!"arbitrary_in<{cq}>(rng, {lo}, {hi})"
@@ -254,7 +256,10 @@ def emitCodec (ns : String) (t : UserType) : M String := do
     let okBody := if oks.isEmpty then "    static_cast<void>(value);\n    return true;\n"
       else s!"    return {" && ".intercalate oks.toList};\n"
     let rangesSpec := s!"template <>\nstruct Ranges<{qn}> \{\n  static bool ok(const {qn}& value) \{\n{okBody}  }\n};\n\n"
-    return rangesSpec ++ s!"template <>\nstruct Codec<{qn}> \{\n  static void encode(std::vector<std::uint8_t>& out, const {qn}& value) \{\n{encBody}  }\n  static std::optional<{qn}> decode(ByteCursor& in) \{\n{decBody}    return {qn}\{{", ".intercalate vals.toList}};\n  }\n  template <class R>\n  static {qn} arbitrary(R& rng) \{\n{arbBody}    return {qn}\{{", ".intercalate arbs.toList}};\n  }\n};\n\n"
+    let candBody := if fields.isEmpty then "    static_cast<void>(value);\n    return {};\n"
+      else s!"    std::vector<{qn}> out;\n{cands}    return out;\n"
+    let candSpec := s!"template <>\nstruct Candidates<{qn}> \{\n  static std::vector<{qn}> of(const {qn}& value) \{\n{candBody}  }\n};\n\n"
+    return rangesSpec ++ candSpec ++ s!"template <>\nstruct Codec<{qn}> \{\n  static void encode(std::vector<std::uint8_t>& out, const {qn}& value) \{\n{encBody}  }\n  static std::optional<{qn}> decode(ByteCursor& in) \{\n{decBody}    return {qn}\{{", ".intercalate vals.toList}};\n  }\n  template <class R>\n  static {qn} arbitrary(R& rng) \{\n{arbBody}    return {qn}\{{", ".intercalate arbs.toList}};\n  }\n};\n\n"
   match t.shape with
   | .enum ctors =>
     return s!"template <>\nstruct Codec<{q}> \{\n  static void encode(std::vector<std::uint8_t>& out, {q} value) \{\n    out.push_back(static_cast<std::uint8_t>(value));\n  }\n  static std::optional<{q}> decode(ByteCursor& in) \{\n    const auto tag = in.read_u8();\n    if (!tag || *tag >= {ctors.size}U) return std::nullopt;\n    return static_cast<{q}>(*tag);\n  }\n  template <class R>\n  static {q} arbitrary(R& rng) \{\n    return static_cast<{q}>(rng.next_u64() % {ctors.size}U);\n  }\n};\n\n"

@@ -68,6 +68,64 @@ struct Ranges<std::variant<Ts...>> {
   }
 };
 
+template <class T>
+struct Candidates {
+  static std::vector<T> of(const T& value) {
+    static_cast<void>(value);
+    return {};
+  }
+};
+
+template <class T>
+struct Candidates<std::optional<T>> {
+  static std::vector<std::optional<T>> of(const std::optional<T>& value) {
+    std::vector<std::optional<T>> out;
+    if (!value) return out;
+    out.emplace_back(std::nullopt);
+    for (auto&& c : Candidates<T>::of(*value)) out.emplace_back(c);
+    return out;
+  }
+};
+
+template <class T>
+struct Candidates<std::vector<T>> {
+  static std::vector<std::vector<T>> of(const std::vector<T>& value) {
+    std::vector<std::vector<T>> out;
+    const std::size_t n = value.size();
+    if (n > 1) {
+      const auto mid = value.begin() + static_cast<std::ptrdiff_t>(n / 2);
+      out.emplace_back(mid, value.end());
+      out.emplace_back(value.begin(), mid);
+    }
+    for (std::size_t i = 0; i < n; ++i) {
+      std::vector<T> fewer = value;
+      fewer.erase(fewer.begin() + static_cast<std::ptrdiff_t>(i));
+      out.push_back(fewer);
+    }
+    for (std::size_t i = 0; i < n; ++i) {
+      for (auto&& c : Candidates<T>::of(value[i])) {
+        std::vector<T> changed = value;
+        changed[i] = c;
+        out.push_back(changed);
+      }
+    }
+    return out;
+  }
+};
+
+template <class... Ts>
+struct Candidates<std::variant<Ts...>> {
+  static std::vector<std::variant<Ts...>> of(const std::variant<Ts...>& value) {
+    return std::visit(
+        [](const auto& alt) {
+          std::vector<std::variant<Ts...>> out;
+          for (auto&& c : Candidates<std::decay_t<decltype(alt)>>::of(alt)) out.emplace_back(c);
+          return out;
+        },
+        value);
+  }
+};
+
 template <class T, class R>
 [[nodiscard]] T arbitrary_in(R& rng, T lo, T hi) {
   using U = std::make_unsigned_t<T>;
