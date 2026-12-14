@@ -552,7 +552,7 @@ int run_diff(const Options& o, const fs::path& gen, const std::string& snake, co
     static_cast<void>(run({da->string(), "--replay-trace", trace.string(), "--impl-transcript", transcript.string()}));
     std::printf("styx: %llu traces where %s and %s agree with each other but both fail the check (exit %d)%s\n",
                 static_cast<unsigned long long>(shared), impl_a.filename().c_str(), impl_b.filename().c_str(),
-                shared_verdict, shared_verdict == 1 ? "; check the spec first" : "");
+                shared_verdict, shared_verdict == 1 || shared_verdict == 2 ? "; check the spec first" : "");
     std::fflush(stdout);
     static_cast<void>(run({STYX_LAKE, "exe", "styx-codegen", "--explain", o.spec, trace.string(), transcript.string()},
                           lake_dir.string()));
@@ -576,7 +576,7 @@ int run_diff(const Options& o, const fs::path& gen, const std::string& snake, co
       static_cast<void>(run({da->string(), "--shrink", trace.string()}));
       std::printf("styx: replay with %s --replay-trace %s.min\n", da->c_str(), trace.c_str());
       stop_failed = true;
-    } else if (diverging.size() < o.keep_going) {
+    } else {
       diverging.push_back(*idx);
     }
   }
