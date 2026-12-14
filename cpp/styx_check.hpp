@@ -930,8 +930,8 @@ template <class H>
   return ok && in.at_end() ? out : seg;
 }
 
-template <class H, class Impl>
-[[nodiscard]] std::vector<DiffKey> diff_steps(const Trace<H>& trace) {
+template <class H, class Impl, class OnStep>
+[[nodiscard]] std::vector<DiffKey> diff_steps(const Trace<H>& trace, OnStep on_step) {
   std::vector<DiffKey> steps;
   bool head = true;
   const ImplRun r = run_impl_checked<H, Impl>(trace, [&](const Bytes& seg) {
@@ -940,6 +940,7 @@ template <class H, class Impl>
     fnv_mix(k.shape, head ? shape_of_head<H>(seg) : shape_of_step<H>(seg));
     steps.push_back(k);
     head = false;
+    on_step(steps);
   });
   if (r.fault != 0) {
     const std::uint64_t fault = static_cast<std::uint64_t>(static_cast<unsigned>(r.fault)) * 2654435761ULL;
@@ -1005,8 +1006,7 @@ int diff_record(std::uint64_t seed, std::uint64_t runs, std::uint64_t max_ops, b
   if (f == nullptr) return kUsage;
   for (std::uint64_t i = 0; i < runs; ++i) {
     const Trace<H> trace = arbitrary_trace<H>(rng, static_cast<std::size_t>(max_ops));
-    g_current = encode_trace(trace);
-    const std::vector<DiffKey> steps = diff_steps<H, Impl>(trace);
+    const std::vector<DiffKey> steps = diff_steps<H, Impl>(trace, [](const std::vector<DiffKey>&) {});
     const Bytes rec = steps_record(steps, with_verdict ? judge<H, Impl>(trace).code : kPass);
     std::fwrite(rec.data(), 1, rec.size(), f);
     std::fflush(f);
@@ -1022,21 +1022,9 @@ int diff_key_file(const std::string& trace_path, const std::string& out) {
   if (!bytes) return kUsage;
   const auto trace = decode_trace<H>(*bytes);
   if (!trace) return kUsage;
-  std::vector<DiffKey> steps;
-  bool head = true;
-  write_file(out, steps_record(steps, kPass));
-  const ImplRun r = run_impl_checked<H, Impl>(*trace, [&](const Bytes& seg) {
-    DiffKey k;
-    fnv_mix(k.full, seg);
-    fnv_mix(k.shape, head ? shape_of_head<H>(seg) : shape_of_step<H>(seg));
-    steps.push_back(k);
-    head = false;
-    write_file(out, steps_record(steps, kPass));
-  });
-  if (r.fault != 0) {
-    const std::uint64_t fault = static_cast<std::uint64_t>(static_cast<unsigned>(r.fault)) * 2654435761ULL;
-    steps.push_back(DiffKey{fault, fault});
-  }
+  write_file(out, steps_record({}, kPass));
+  const std::vector<DiffKey> steps =
+      diff_steps<H, Impl>(*trace, [&](const std::vector<DiffKey>& so_far) { write_file(out, steps_record(so_far, kPass)); });
   write_file(out, steps_record(steps, judge<H, Impl>(*trace).code));
   return kPass;
 }

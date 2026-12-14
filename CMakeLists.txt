@@ -275,13 +275,13 @@ add_test(NAME m3_diff_flags_shared_spec_break COMMAND styx check Csv.spec
          --type styx_test::Csv --impl-b ${PROJECT_SOURCE_DIR}/cpp/testdata/spec_input/csv.hpp --type-b styx_test::Csv
          -D CSV_SEVEN_MUTANT --runs 2000 --work ${CMAKE_BINARY_DIR}/m3/diff_shared)
 set_tests_properties(m3_diff_flags_shared_spec_break PROPERTIES
-  PASS_REGULAR_EXPRESSION "[1-9][0-9]* traces where csv.hpp and csv.hpp agree with each other but not with the spec")
+  PASS_REGULAR_EXPRESSION "[1-9][0-9]* traces where csv.hpp and csv.hpp agree with each other but both fail the check \\(exit 1\\); check the spec first")
 add_test(NAME m3_diff_both_crash_is_reported COMMAND styx check Csv.spec
          --spec-root ${PROJECT_SOURCE_DIR}/cpp/testdata/spec_input --impl ${PROJECT_SOURCE_DIR}/cpp/testdata/spec_input/csv.hpp
          --type styx_test::Csv --impl-b ${PROJECT_SOURCE_DIR}/cpp/testdata/spec_input/csv.hpp --type-b styx_test::Csv
          -D CSV_CRASH_MUTANT --runs 2000 --work ${CMAKE_BINARY_DIR}/m3/diff_crash)
 set_tests_properties(m3_diff_both_crash_is_reported PROPERTIES
-  PASS_REGULAR_EXPRESSION "both recordings stopped at trace [0-9]+.*cross-impl differential: FAILED")
+  PASS_REGULAR_EXPRESSION "the recording of both implementations stopped at trace [0-9]+")
 add_test(NAME m3_diff_known_skips_classes COMMAND styx check Csv.spec
          --spec-root ${PROJECT_SOURCE_DIR}/cpp/testdata/spec_input --impl ${PROJECT_SOURCE_DIR}/cpp/testdata/spec_input/csv.hpp
          --type styx_test::Csv --impl-b ${PROJECT_SOURCE_DIR}/cpp/testdata/spec_input/csv_variant.hpp

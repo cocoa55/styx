@@ -508,18 +508,26 @@ int run_diff(const Options& o, const fs::path& gen, const std::string& snake, co
   std::uint64_t skipped = 0;
   std::uint64_t shared = 0;
   std::uint64_t first_shared = 0;
+  int shared_verdict = 0;
   for (std::uint64_t i = 0; i < runs; ++i) {
     static const Recorded none;
     const bool short_a = i >= ra.size();
     const bool short_b = i >= rb.size();
-    const Recorded& a = short_a ? none : ra[i];
-    const Recorded& b = short_b ? none : rb[i];
-    auto cls = first_difference(a.steps, b.steps);
-    if (short_a && short_b) cls = "end/end";
+    if (short_a || short_b) {
+      std::printf("styx: the recording of %s stopped at trace %llu (crash or oracle crash), so later traces were not compared\n",
+                  short_a && short_b ? "both implementations" : short_a ? impl_a.filename().c_str() : impl_b.filename().c_str(),
+                  static_cast<unsigned long long>(i));
+      if (diverging.size() < o.keep_going) diverging.push_back(i);
+      break;
+    }
+    const auto cls = first_difference(ra[i].steps, rb[i].steps);
     if (!cls) {
-      if (a.verdict == 1) {
+      if (ra[i].verdict != 0) {
         ++shared;
-        if (shared == 1) first_shared = i;
+        if (shared == 1) {
+          first_shared = i;
+          shared_verdict = ra[i].verdict;
+        }
       }
       continue;
     }
@@ -529,11 +537,6 @@ int run_diff(const Options& o, const fs::path& gen, const std::string& snake, co
     } else if (diverging.size() < o.keep_going) {
       seen_classes.push_back(*cls);
       diverging.push_back(i);
-    }
-    if (short_a && short_b) {
-      std::printf("styx: both recordings stopped at trace %llu, so later traces were not compared\n",
-                  static_cast<unsigned long long>(i));
-      break;
     }
   }
   if (skipped > 0) std::printf("styx: %llu traces hit known divergence classes\n", static_cast<unsigned long long>(skipped));
@@ -545,8 +548,9 @@ int run_diff(const Options& o, const fs::path& gen, const std::string& snake, co
     std::error_code sec;
     fs::remove(transcript, sec);
     static_cast<void>(run({da->string(), "--replay-trace", trace.string(), "--impl-transcript", transcript.string()}));
-    std::printf("styx: %llu traces where %s and %s agree with each other but not with the spec; check the spec first\n",
-                static_cast<unsigned long long>(shared), impl_a.filename().c_str(), impl_b.filename().c_str());
+    std::printf("styx: %llu traces where %s and %s agree with each other but both fail the check (exit %d)%s\n",
+                static_cast<unsigned long long>(shared), impl_a.filename().c_str(), impl_b.filename().c_str(),
+                shared_verdict, shared_verdict == 1 ? "; check the spec first" : "");
     std::fflush(stdout);
     static_cast<void>(run({STYX_LAKE, "exe", "styx-codegen", "--explain", o.spec, trace.string(), transcript.string()},
                           lake_dir.string()));
@@ -564,10 +568,11 @@ int run_diff(const Options& o, const fs::path& gen, const std::string& snake, co
     const fs::path raw = trace.string() + ".raw";
     static_cast<void>(
         run({da->string(), "--max-ops", o.max_ops, "--diff-dump", o.seed, std::to_string(index), raw.string()}));
+    std::error_code sec;
     if (run({da->string(), "--diff-shrink", raw.string(), db->string(), trace.string()}) != 0) {
-      std::error_code sec;
       fs::copy_file(raw, trace, fs::copy_options::overwrite_existing, sec);
     }
+    fs::remove(raw, sec);
     const int va = run({da->string(), "--replay-trace", trace.string()});
     const int vb = run({db->string(), "--replay-trace", trace.string()});
     std::printf("styx: %s and %s diverge on trace %llu (A %s the spec, B %s the spec)\n", impl_a.filename().c_str(),
@@ -740,7 +745,9 @@ int check(const Options& o) {
     if ((rc == 77 || rc == 78 || rc == 79 || rc == 80) && fs::exists(artifact)) {
       static_cast<void>(run({driver.string(), "--shrink", artifact.string()}));
     }
-    if (rc == 0 && o.backend == "hybrid" && fs::exists(STYX_FUZZER_RT) && o.fuzz_runs != "0") {
+    if (rc == 0 && o.backend == "hybrid" && !o.known.empty()) {
+      std::printf("styx: --known applies to the PRNG backend; skipping the libFuzzer pass\n");
+    } else if (rc == 0 && o.backend == "hybrid" && fs::exists(STYX_FUZZER_RT) && o.fuzz_runs != "0") {
       rc = run_libfuzzer_pass(o.fuzz_runs);
     }
   } else {
