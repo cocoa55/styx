@@ -201,6 +201,11 @@ foreach(oracle IN LISTS STYX_ORACLES)
   add_dependencies(styx styx_oracle_${oracle})
 endforeach()
 
+add_executable(styx_runtime_ranges_test cpp/runtime_ranges_test.cpp)
+target_compile_options(styx_runtime_ranges_test PRIVATE -stdlib=libc++ -Wconversion -Wsign-conversion)
+target_link_options(styx_runtime_ranges_test PRIVATE -stdlib=libc++)
+add_test(NAME m5_ranges_check_list_elements COMMAND styx_runtime_ranges_test)
+
 add_executable(styx_oracle_abi_test cpp/oracle_abi_test.cpp ${STYX_GEN_HPP})
 target_include_directories(styx_oracle_abi_test PRIVATE cpp ${STYX_GEN_DIR})
 target_compile_options(styx_oracle_abi_test PRIVATE -stdlib=libc++ -Wconversion -Wsign-conversion)

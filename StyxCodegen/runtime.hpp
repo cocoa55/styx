@@ -51,6 +51,16 @@ struct Ranges<std::optional<T>> {
   static bool ok(const std::optional<T>& value) { return !value || Ranges<T>::ok(*value); }
 };
 
+template <class T>
+struct Ranges<std::vector<T>> {
+  static bool ok(const std::vector<T>& value) {
+    for (const auto& item : value) {
+      if (!Ranges<T>::ok(item)) return false;
+    }
+    return true;
+  }
+};
+
 template <class... Ts>
 struct Ranges<std::variant<Ts...>> {
   static bool ok(const std::variant<Ts...>& value) {
