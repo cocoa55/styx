@@ -4,7 +4,9 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <charconv>
 #include <cctype>
+#include <cerrno>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -50,8 +52,8 @@ struct Options {
   std::vector<std::string> known;
 };
 
-int run(const std::vector<std::string>& argv, const std::optional<std::string>& cwd = std::nullopt,
-        const std::vector<std::string>& extra_env = {}, const std::optional<std::string>& stderr_path = std::nullopt) {
+pid_t spawn(const std::vector<std::string>& argv, const std::optional<std::string>& cwd = std::nullopt,
+            const std::vector<std::string>& extra_env = {}, const std::optional<std::string>& stderr_path = std::nullopt) {
   std::vector<std::string> owned = argv;
   std::vector<char*> args;
   args.reserve(owned.size() + 1);
@@ -96,13 +98,51 @@ int run(const std::vector<std::string>& argv, const std::optional<std::string>& 
   posix_spawn_file_actions_destroy(&actions);
   if (rc != 0) {
     std::fprintf(stderr, "styx: cannot run %s\n", argv[0].c_str());
-    return 127;
+    return -1;
   }
+  return pid;
+}
+
+int wait_for(pid_t pid) {
+  if (pid < 0) return 127;
   int status = 0;
-  if (waitpid(pid, &status, 0) != pid) return 127;
+  pid_t got = -1;
+  do {
+    got = waitpid(pid, &status, 0);
+  } while (got < 0 && errno == EINTR);
+  if (got != pid) return 127;
   if (WIFEXITED(status)) return WEXITSTATUS(status);
   return 128 + WTERMSIG(status);
 }
+
+int run(const std::vector<std::string>& argv, const std::optional<std::string>& cwd = std::nullopt,
+        const std::vector<std::string>& extra_env = {}, const std::optional<std::string>& stderr_path = std::nullopt) {
+  return wait_for(spawn(argv, cwd, extra_env, stderr_path));
+}
+
+class BackgroundJob {
+ public:
+  BackgroundJob() = default;
+  BackgroundJob(const BackgroundJob&) = delete;
+  BackgroundJob& operator=(const BackgroundJob&) = delete;
+  BackgroundJob(BackgroundJob&&) = delete;
+  BackgroundJob& operator=(BackgroundJob&&) = delete;
+  ~BackgroundJob() { static_cast<void>(wait()); }
+
+  void start(const std::vector<std::string>& argv, const std::string& stderr_path) {
+    static_cast<void>(wait());
+    pid_ = spawn(argv, std::nullopt, {}, stderr_path);
+  }
+  [[nodiscard]] bool started() const { return pid_ >= 0; }
+  int wait() {
+    if (pid_ < 0) return 127;
+    const int rc = wait_for(pid_);
+    pid_ = -1;
+    return rc;
+  }
+ private:
+  pid_t pid_ = -1;
+};
 
 std::string read_text(const fs::path& path) {
   std::ifstream in(path, std::ios::binary);
@@ -718,20 +758,12 @@ int check(const Options& o) {
   };
   for (const auto& l : o.links) link.push_back(fs::exists(l) ? fs::absolute(l).string() : l);
   const fs::path driver = work / "driver";
-  std::vector<std::string> build{STYX_CXX, driver_tu.string(), "-o", driver.string(), "-fsanitize=address,undefined"};
-  build.insert(build.end(), flags.begin(), flags.end());
-  build.insert(build.end(), san.begin(), san.end());
-  build.insert(build.end(), link.begin(), link.end());
-  if (run(build) != 0) {
-    gate(4, "differential fuzz", 1);
-    return kGateFailed;
-  }
-  const fs::path artifact = work / "failure.trace";
-  std::error_code ec;
-  fs::remove(artifact, ec);
-
-  const auto run_libfuzzer_pass = [&](const std::string& fuzz_budget) -> int {
-    const fs::path fuzzer = work / "fuzzer";
+  const fs::path fuzzer = work / "fuzzer";
+  const fs::path fuzzer_log = work / "fuzzer_build.log";
+  const bool wants_fuzzer = o.backend == "libfuzzer" ||
+                            (o.backend == "hybrid" && fs::exists(STYX_FUZZER_RT) && o.fuzz_runs != "0");
+  BackgroundJob fuzzer_build;
+  if (wants_fuzzer) {
 #if defined(__APPLE__)
     std::vector<std::string> fbuild{STYX_CXX, driver_tu.string(), "-o", fuzzer.string(),
                                     "-fsanitize=fuzzer,address,undefined", "-DSTYX_LIBFUZZER"};
@@ -746,7 +778,29 @@ int check(const Options& o) {
     fbuild.insert(fbuild.end(), link.begin(), link.end());
     fbuild.insert(fbuild.end(), {"-Wl,--whole-archive", STYX_FUZZER_RT, "-Wl,--no-whole-archive", STYX_LIBSTDCXX});
 #endif
-    if (run(fbuild) != 0) return kGateFailed;
+    fuzzer_build.start(fbuild, fuzzer_log.string());
+  }
+  const auto finish_fuzzer_build = [&]() -> int {
+    if (!fuzzer_build.started()) return wants_fuzzer ? 127 : 0;
+    const int frc = fuzzer_build.wait();
+    if (frc != 0) std::fputs(read_text(fuzzer_log).c_str(), stderr);
+    return frc;
+  };
+  std::vector<std::string> build{STYX_CXX, driver_tu.string(), "-o", driver.string(), "-fsanitize=address,undefined"};
+  build.insert(build.end(), flags.begin(), flags.end());
+  build.insert(build.end(), san.begin(), san.end());
+  build.insert(build.end(), link.begin(), link.end());
+  if (run(build) != 0) {
+    static_cast<void>(fuzzer_build.wait());
+    gate(4, "differential fuzz", 1);
+    return kGateFailed;
+  }
+  const fs::path artifact = work / "failure.trace";
+  std::error_code ec;
+  fs::remove(artifact, ec);
+
+  const auto run_libfuzzer_pass = [&](const std::string& fuzz_budget) -> int {
+    if (finish_fuzzer_build() != 0) return kGateFailed;
     const fs::path corpus = work / "fuzz";
     fs::remove_all(corpus, ec);
     fs::create_directories(corpus);
@@ -777,6 +831,7 @@ int check(const Options& o) {
   } else {
     rc = run_libfuzzer_pass(o.runs);
   }
+  static_cast<void>(fuzzer_build.wait());
   gate(4, "differential fuzz", rc);
   const fs::path minimal = artifact.string() + ".min";
   if (rc == 80 && fs::exists(minimal)) {
@@ -864,6 +919,13 @@ int scaffold(std::string_view kind, const std::string& name, const fs::path& dir
   return 0;
 }
 
+bool is_u64(const std::string& s) {
+  std::uint64_t v = 0;
+  const char* end = s.data() + s.size();
+  const auto [ptr, ec] = std::from_chars(s.data(), end, v);
+  return !s.empty() && ec == std::errc{} && ptr == end;
+}
+
 int usage() {
   std::fprintf(stderr,
                "usage: styx new parser|machine <Name> [--dir DIR]\n"
@@ -910,7 +972,7 @@ int main(int argc, char** argv) try {
     } else if (a == "--max-ops") {
       o.max_ops = v;
     } else if (a == "--keep-going") {
-      if (v.empty() || v.find_first_not_of("0123456789") != std::string::npos) return usage();
+      if (!is_u64(v)) return usage();
       o.keep_going = std::max<std::size_t>(1, std::stoull(v));
     } else if (a == "--work") {
       o.work = v;
@@ -948,7 +1010,7 @@ int main(int argc, char** argv) try {
     }
   }
   for (const std::string& n : {o.runs, o.fuzz_runs, o.seed, o.max_ops}) {
-    if (n.empty() || n.find_first_not_of("0123456789") != std::string::npos) return usage();
+    if (!is_u64(n)) return usage();
   }
   return check(o);
 } catch (const std::exception& e) {

@@ -60,7 +60,7 @@ target_compile_options(styx_hardening INTERFACE
   -fstack-protector-strong
   -D_GLIBCXX_ASSERTIONS
   -D_LIBCPP_HARDENING_MODE=_LIBCPP_HARDENING_MODE_EXTENSIVE
-  $<$<NOT:$<CONFIG:Debug>>:-D_FORTIFY_SOURCE=3>)
+  $<$<NOT:$<CONFIG:Debug>>:-D_FORTIFY_SOURCE=3 -ftrivial-auto-var-init=zero>)
 if(UNIX AND NOT APPLE)
   target_compile_options(styx_hardening INTERFACE -fstack-clash-protection)
   if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64)$")
@@ -166,7 +166,7 @@ set_tests_properties(m2_mutant_is_caught PROPERTIES
   PASS_REGULAR_EXPRESSION "styx m2: [1-9][0-9]* mismatch"
   FAIL_REGULAR_EXPRESSION "AddressSanitizer|UndefinedBehaviorSanitizer")
 
-find_program(STYX_CLANG_TIDY NAMES clang-tidy-18 clang-tidy REQUIRED)
+find_program(STYX_CLANG_TIDY NAMES clang-tidy-20 clang-tidy REQUIRED)
 execute_process(COMMAND ${CMAKE_CXX_COMPILER} -print-resource-dir OUTPUT_VARIABLE STYX_CLANG_RESOURCE_DIR
                 OUTPUT_STRIP_TRAILING_WHITESPACE COMMAND_ERROR_IS_FATAL ANY)
 if(APPLE)
@@ -215,6 +215,11 @@ target_link_libraries(styx_oracle_abi_test PRIVATE styx_hardening styx_oracle_ri
 set(STYX_CHECK_RB check Styx.RingBuffer.spec --impl ${PROJECT_SOURCE_DIR}/cpp/ring_buffer.hpp
     --type styx::ring_buffer::RingBuffer)
 add_test(NAME m3_oracle_abi COMMAND styx_oracle_abi_test)
+add_test(NAME cli_rejects_out_of_range_runs COMMAND styx check Styx.RingBuffer.spec --impl x.hpp --type T
+         --runs 18446744073709551616)
+add_test(NAME cli_rejects_signed_seed COMMAND styx check Styx.RingBuffer.spec --impl x.hpp --type T --seed -1)
+set_tests_properties(cli_rejects_out_of_range_runs cli_rejects_signed_seed PROPERTIES
+  PASS_REGULAR_EXPRESSION "usage: styx check")
 add_test(NAME m3_check_prng COMMAND styx ${STYX_CHECK_RB} --runs 3000 --work ${CMAKE_BINARY_DIR}/m3/prng)
 add_test(NAME m3_check_prng_mutant_shrinks COMMAND styx ${STYX_CHECK_RB} -D STYX_M2_MUTANT
          --runs 3000 --work ${CMAKE_BINARY_DIR}/m3/mutant)
@@ -409,7 +414,7 @@ set_tests_properties(m3_check_prng m3_check_prng_mutant_shrinks m3_check_ub_muta
   m4_check_mutant_shrinks m5_check_prng m5_check_libfuzzer m5_check_mutant_shrinks m5_check_hardening_mutant_shrinks m5_out_of_tree_check m5_out_of_tree_link_check
   m5_out_of_tree_mutant_shrinks m6_allocator_hybrid_forbid_allocs m6_allocator_overlap_mutant m6_allocator_invariant_mutant m6_allocator_heap_mutant
   kit_parser_check kit_parser_bare_lf_mutant kit_parser_ctl_mutant kit_new_parser_checks kit_new_machine_checks
-  PROPERTIES RUN_SERIAL ON TIMEOUT 600)
+  PROPERTIES TIMEOUT 600)
 
 if(STYX_UPSTREAM)
   set(STYX_UPSTREAM_INC ${CMAKE_BINARY_DIR}/upstream/include)
@@ -429,7 +434,7 @@ if(STYX_UPSTREAM)
            --type styx::upstream::lru_cache::Adapter -I ${STYX_UPSTREAM_INC} --runs 5000
            --work ${CMAKE_BINARY_DIR}/upstream/lru)
   set_tests_properties(upstream_spsc_queue_check upstream_lru_cache_check PROPERTIES
-    PASS_REGULAR_EXPRESSION "styx gate 4/4 differential fuzz: ok" RUN_SERIAL ON TIMEOUT 600)
+    PASS_REGULAR_EXPRESSION "styx gate 4/4 differential fuzz: ok" TIMEOUT 600)
 endif()
 
 include(GNUInstallDirs)
