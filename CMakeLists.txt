@@ -219,7 +219,7 @@ add_test(NAME cli_rejects_out_of_range_runs COMMAND styx check Styx.RingBuffer.s
          --runs 18446744073709551616)
 add_test(NAME cli_rejects_signed_seed COMMAND styx check Styx.RingBuffer.spec --impl x.hpp --type T --seed -1)
 set_tests_properties(cli_rejects_out_of_range_runs cli_rejects_signed_seed PROPERTIES
-  PASS_REGULAR_EXPRESSION "usage: styx check")
+  PASS_REGULAR_EXPRESSION "styx check <Spec.decl>")
 add_test(NAME m3_check_prng COMMAND styx ${STYX_CHECK_RB} --runs 3000 --work ${CMAKE_BINARY_DIR}/m3/prng)
 add_test(NAME m3_check_prng_mutant_shrinks COMMAND styx ${STYX_CHECK_RB} -D STYX_M2_MUTANT
          --runs 3000 --work ${CMAKE_BINARY_DIR}/m3/mutant)
