@@ -416,7 +416,7 @@ int run_diff(const Options& o, const fs::path& gen, const std::string& snake, co
 #endif
     };
     for (const auto& l : links) link.push_back(fs::exists(l) ? fs::absolute(l).string() : l);
-    const fs::path driver = work / ("driver_" + suffix);
+    fs::path driver = work / ("driver_" + suffix);
     std::vector<std::string> build{STYX_CXX, driver_tu.string(), "-o", driver.string(), "-fsanitize=address,undefined"};
     build.insert(build.end(), flags.begin(), flags.end());
     build.insert(build.end(), san.begin(), san.end());
