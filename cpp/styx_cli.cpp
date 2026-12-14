@@ -442,47 +442,65 @@ int run_diff(const Options& o, const fs::path& gen, const std::string& snake, co
   const std::uint64_t runs = std::stoull(o.runs);
   const std::size_t na = ba.size() / 8;
   const std::size_t nb = bb.size() / 8;
-  std::optional<std::uint64_t> diverge;
-  for (std::uint64_t i = 0; i < runs; ++i) {
-    if (i >= na || i >= nb) {
-      diverge = i;
-      break;
-    }
-    if (std::memcmp(ba.data() + i * 8, bb.data() + i * 8, 8) != 0) {
-      diverge = i;
-      break;
-    }
+  std::vector<std::uint64_t> diverging;
+  std::vector<std::string> seen_pairs;
+  for (std::uint64_t i = 0; i < runs && diverging.size() < o.keep_going; ++i) {
+    const bool short_a = i >= na;
+    const bool short_b = i >= nb;
+    if (!short_a && !short_b && std::memcmp(ba.data() + i * 8, bb.data() + i * 8, 8) == 0) continue;
+    std::string pair;
+    pair.append(short_a ? std::string(8, '\xff') : ba.substr(i * 8, 8));
+    pair.append(short_b ? std::string(8, '\xfe') : bb.substr(i * 8, 8));
+    if (std::find(seen_pairs.begin(), seen_pairs.end(), pair) != seen_pairs.end()) continue;
+    seen_pairs.push_back(pair);
+    diverging.push_back(i);
   }
-  if (!diverge) {
+  if (diverging.empty()) {
     gate(4, "cross-impl differential", 0);
     std::printf("styx: %llu traces, %s and %s agree\n", static_cast<unsigned long long>(runs),
                 impl_a.filename().c_str(), impl_b.filename().c_str());
     return 0;
   }
   gate(4, "cross-impl differential", 1);
-  const fs::path trace = work / "diff.trace";
-  static_cast<void>(
-      run({da->string(), "--max-ops", o.max_ops, "--diff-dump", o.seed, std::to_string(*diverge), trace.string()}));
-  const int va = run({da->string(), "--replay-trace", trace.string()});
-  const int vb = run({db->string(), "--replay-trace", trace.string()});
-  std::printf("styx: %s and %s diverge on trace %llu (A %s the spec, B %s the spec)\n", impl_a.filename().c_str(),
-              impl_b.filename().c_str(), static_cast<unsigned long long>(*diverge),
-              va == 0 ? "matches" : "breaks", vb == 0 ? "matches" : "breaks");
-  std::fflush(stdout);
-  const auto explain = [&](const fs::path& driver, const fs::path& impl) {
-    const fs::path transcript = work / (impl.filename().string() + ".impl");
-    std::error_code ec;
-    fs::remove(transcript, ec);
-    static_cast<void>(run({driver.string(), "--replay-trace", trace.string(), "--impl-transcript", transcript.string()}));
-    std::printf("styx: spec vs %s\n", impl.filename().c_str());
+  const auto report = [&](std::uint64_t index, const fs::path& trace) {
+    static_cast<void>(
+        run({da->string(), "--max-ops", o.max_ops, "--diff-dump", o.seed, std::to_string(index), trace.string()}));
+    const int va = run({da->string(), "--replay-trace", trace.string()});
+    const int vb = run({db->string(), "--replay-trace", trace.string()});
+    std::printf("styx: %s and %s diverge on trace %llu (A %s the spec, B %s the spec)\n", impl_a.filename().c_str(),
+                impl_b.filename().c_str(), static_cast<unsigned long long>(index), va == 0 ? "matches" : "breaks",
+                vb == 0 ? "matches" : "breaks");
     std::fflush(stdout);
-    static_cast<void>(run({STYX_LAKE, "exe", "styx-codegen", "--explain", o.spec, trace.string(), transcript.string()},
-                          lake_dir.string()));
-    std::fflush(stdout);
+    const auto explain = [&](const fs::path& driver, const fs::path& impl) {
+      const fs::path transcript = work / (impl.filename().string() + ".impl");
+      std::error_code ec;
+      fs::remove(transcript, ec);
+      static_cast<void>(
+          run({driver.string(), "--replay-trace", trace.string(), "--impl-transcript", transcript.string()}));
+      std::printf("styx: spec vs %s\n", impl.filename().c_str());
+      std::fflush(stdout);
+      static_cast<void>(run({STYX_LAKE, "exe", "styx-codegen", "--explain", o.spec, trace.string(), transcript.string()},
+                            lake_dir.string()));
+      std::fflush(stdout);
+    };
+    explain(*da, impl_a);
+    explain(*db, impl_b);
   };
-  explain(*da, impl_a);
-  explain(*db, impl_b);
-  std::printf("styx: replay with %s --replay-trace %s\n", da->c_str(), trace.c_str());
+  if (o.keep_going <= 1) {
+    const fs::path trace = work / "diff.trace";
+    report(diverging.front(), trace);
+    std::printf("styx: replay with %s --replay-trace %s\n", da->c_str(), trace.c_str());
+    return kGateFailed;
+  }
+  const fs::path dir = work / "distinct";
+  std::error_code ec;
+  fs::remove_all(dir, ec);
+  fs::create_directories(dir);
+  for (std::size_t k = 0; k < diverging.size(); ++k) {
+    std::printf("styx: distinct divergence %zu\n", k + 1);
+    report(diverging[k], dir / (std::to_string(k + 1) + ".trace"));
+  }
+  std::printf("styx: %zu distinct divergence(s) in %s\n", diverging.size(), dir.c_str());
   return kGateFailed;
 }
 
