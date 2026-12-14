@@ -2,6 +2,7 @@
 
 #include <lean/lean.h>
 #include <pthread.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 
@@ -26,8 +27,17 @@ static void check_init(lean_object *res) {
   lean_dec_ref(res);
 }
 
+static void install_signal_stack(void) {
+  static char stack[1U << 20U];
+  stack_t ss = {0};
+  ss.ss_sp = stack;
+  ss.ss_size = sizeof stack;
+  if (sigaltstack(&ss, NULL) != 0) abort();
+}
+
 static void runtime_init_once(void) {
   lean_initialize_runtime_module();
+  install_signal_stack();
   check_init(runtime_initialize_styx_Styx(1));
 #ifdef STYX_EXTRA_INIT
   check_init(STYX_EXTRA_INIT(1));

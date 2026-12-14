@@ -26,7 +26,7 @@ def seqNames : List Name := [``List, ``Array, ``ByteArray]
 def bounds? (ty : Name) : Option (Int × Int) :=
   if seqNames.contains ty then some (0, 2 ^ 32 - 1) else intBounds? ty
 
-private def signedNum (neg num : Syntax) : Option Int := do
+def signedNum (neg num : Syntax) : Option Int := do
   let n ← num.isNatLit?
   return if neg.getNumArgs > 0 then -(n : Int) else n
 
@@ -53,7 +53,17 @@ initialize cppRangeAttr : ParametricAttribute (Int × Int) ←
       return (lo, hi)
   }
 
+initialize ctorRangeExt : SimplePersistentEnvExtension (Name × Int × Int) (NameMap (Int × Int)) ←
+  registerSimplePersistentEnvExtension {
+    addEntryFn := fun m (n, b) => m.insert n b
+    addImportedFn := fun ess => ess.foldl (fun m es => es.foldl (fun m (n, b) => m.insert n b) m) {}
+  }
+
+syntax (name := cppRangeCmd) "cpp_range " ident ppSpace ident " (" "-"? num ", " "-"? num ")" : command
+
 def get? (env : Environment) (field : Name) : Option (Int × Int) :=
-  cppRangeAttr.getParam? env field
+  match cppRangeAttr.getParam? env field with
+  | some b => some b
+  | none => (ctorRangeExt.getState env).find? field
 
 end Styx.Range

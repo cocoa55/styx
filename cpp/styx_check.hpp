@@ -61,21 +61,15 @@ struct OracleScope {
   ~OracleScope() { g_in_oracle = 0; }
 };
 
-inline bool install_signal_stack() {
-  static std::vector<char> alt(std::size_t{1} << 20U);
-  stack_t ss{};
-  ss.ss_sp = alt.data();
-  ss.ss_size = alt.size();
-  return sigaltstack(&ss, nullptr) == 0;
-}
+inline volatile std::sig_atomic_t g_in_module_init = 0;
 
 inline void oracle_runtime_init() {
   {
     const OracleScope scope;
+    g_in_module_init = 1;
     styx_oracle_runtime_init();
+    g_in_module_init = 0;
   }
-  static const bool installed = install_signal_stack();
-  static_cast<void>(installed);
 }
 
 inline int g_alloc_guard_depth = 0;
@@ -452,6 +446,12 @@ inline void write_stderr(std::string_view msg) noexcept {
 
 [[noreturn]] inline void crash_exit() {
   dump_current();
+  if (g_in_module_init != 0) {
+    write_stderr(
+        "styx: the Lean oracle crashed while loading the spec module. Lean computes constants (values with no inputs) "
+        "at load time, so a constant that recurses too deeply crashes every run. Make it depend on the state or op.\n");
+    ::_exit(kOracleCrash);
+  }
   if (g_in_oracle != 0) {
     write_stderr("styx: the Lean oracle crashed (a spec bug, such as unbounded recursion; not the implementation)\n");
     ::_exit(kOracleCrash);

@@ -18,7 +18,12 @@ class Tally {
   [[nodiscard]] static std::expected<Tally, std::monostate> create(const Config& config) { return Tally(config.limit); }
 
   [[nodiscard]] std::expected<std::uint16_t, styx::tally::Overflow> step(const Op& op) {
-    if (const auto* add = std::get_if<styx::tally::OpAdd>(&op)) return try_add(add->n);
+    if (const auto* add = std::get_if<styx::tally::OpAdd>(&op)) {
+#ifdef TALLY_ADD_PROBE
+      if (add->n > 600U) return std::uint16_t{0xffffU};
+#endif
+      return try_add(add->n);
+    }
     if (const auto* all = std::get_if<styx::tally::OpAddAll>(&op)) {
       const auto& items = all->b.items;
 #ifdef TALLY_BATCH_PROBE

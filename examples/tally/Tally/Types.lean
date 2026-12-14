@@ -27,6 +27,8 @@ inductive Op where
   | reset
   deriving Repr, BEq, WireCodec
 
+cpp_range Op.add n (0, 600)
+
 inductive Overflow where
   | overflow
   deriving Repr, BEq, WireCodec

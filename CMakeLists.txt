@@ -241,6 +241,16 @@ add_test(NAME m3_spec_input_explains_mutant COMMAND styx check Csv.spec --spec-r
          --backend prng --runs 2000 --work ${CMAKE_BINARY_DIR}/m3/spec_input_mutant)
 set_tests_properties(m3_spec_input_explains_mutant PROPERTIES
   PASS_REGULAR_EXPRESSION "shrunk to 1 op\\(s\\).*op 1  \\{ xs := \\[[0-9]+\\] \\}\n      input \"[0-9]+\"\n      spec  [0-9]+.*<-- diverges")
+add_test(NAME m1_codegen_recursion_is_summarized COMMAND styx check Recur.spec
+         --spec-root ${PROJECT_SOURCE_DIR}/cpp/testdata/spec_recursion --impl ${PROJECT_SOURCE_DIR}/cpp/testdata/spec_recursion/recur.hpp
+         --type styx_test::Recur --backend prng --runs 50 --work ${CMAKE_BINARY_DIR}/m1/recur)
+set_tests_properties(m1_codegen_recursion_is_summarized PROPERTIES
+  PASS_REGULAR_EXPRESSION "#1-#[0-9]+ Recur.count \\([0-9]+ frames\\).*innermost function: Recur.count")
+add_test(NAME m3_module_init_crash_is_reported COMMAND styx check Hoist.spec
+         --spec-root ${PROJECT_SOURCE_DIR}/cpp/testdata/spec_recursion --impl ${PROJECT_SOURCE_DIR}/cpp/testdata/spec_recursion/hoist.hpp
+         --type styx_test::Hoist --backend prng --runs 50 --work ${CMAKE_BINARY_DIR}/m3/hoist)
+set_tests_properties(m3_module_init_crash_is_reported PROPERTIES
+  PASS_REGULAR_EXPRESSION "crashed while loading the spec module.*exit 80, 0 ops")
 add_test(NAME m3_check_libfuzzer COMMAND styx ${STYX_CHECK_RB} --backend libfuzzer --runs 20000
          --work ${CMAKE_BINARY_DIR}/m3/fuzz)
 add_test(NAME m3_check_libfuzzer_mutant_shrinks COMMAND styx ${STYX_CHECK_RB} -D STYX_M2_MUTANT
@@ -305,7 +315,10 @@ target_compile_options(styx_tally_c PRIVATE -fsanitize=address,undefined -fno-sa
 add_test(NAME m5_out_of_tree_link_check COMMAND styx check Tally.spec --spec-root ${PROJECT_SOURCE_DIR}/examples/tally
          --impl ${PROJECT_SOURCE_DIR}/examples/tally/tally_linked.hpp --type example::LinkedTally
          --link $<TARGET_FILE:styx_tally_c> --runs 3000 --work ${CMAKE_BINARY_DIR}/m5/oot_link)
-set_tests_properties(m5_out_of_tree_check m5_out_of_tree_link_check m5_cpp_range_bounds_list_length PROPERTIES PASS_REGULAR_EXPRESSION "styx gate 4/4 differential fuzz: ok")
+add_test(NAME m5_cpp_range_bounds_ctor_field COMMAND styx ${STYX_CHECK_OOT} -D TALLY_ADD_PROBE --runs 3000
+         --work ${CMAKE_BINARY_DIR}/m5/oot_ctor)
+set_tests_properties(m5_out_of_tree_check m5_out_of_tree_link_check m5_cpp_range_bounds_list_length
+  m5_cpp_range_bounds_ctor_field PROPERTIES PASS_REGULAR_EXPRESSION "styx gate 4/4 differential fuzz: ok")
 set_tests_properties(m5_out_of_tree_mutant_shrinks PROPERTIES
   PASS_REGULAR_EXPRESSION "styx shrink: exit 1, [0-9]+ ops -> shrunk to [1-2] op\\(s\\).*Op.add")
 set(STYX_CHECK_ALLOC check Styx.Allocator.spec --impl ${PROJECT_SOURCE_DIR}/cpp/allocator.hpp --type styx::allocator::Allocator)
