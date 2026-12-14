@@ -509,15 +509,17 @@ int run_diff(const Options& o, const fs::path& gen, const std::string& snake, co
   std::uint64_t shared = 0;
   std::uint64_t first_shared = 0;
   int shared_verdict = 0;
+  std::optional<std::uint64_t> stopped;
+  bool stopped_both = false;
   for (std::uint64_t i = 0; i < runs; ++i) {
-    static const Recorded none;
     const bool short_a = i >= ra.size();
     const bool short_b = i >= rb.size();
     if (short_a || short_b) {
-      std::printf("styx: the recording of %s stopped at trace %llu (crash or oracle crash), so later traces were not compared\n",
+      std::printf("styx: the recording of %s stopped at trace %llu, so later traces were not compared\n",
                   short_a && short_b ? "both implementations" : short_a ? impl_a.filename().c_str() : impl_b.filename().c_str(),
                   static_cast<unsigned long long>(i));
-      if (diverging.size() < o.keep_going) diverging.push_back(i);
+      stopped = i;
+      stopped_both = short_a && short_b;
       break;
     }
     const auto cls = first_difference(ra[i].steps, rb[i].steps);
@@ -556,9 +558,31 @@ int run_diff(const Options& o, const fs::path& gen, const std::string& snake, co
                           lake_dir.string()));
     std::fflush(stdout);
   }
+  bool stop_failed = false;
+  if (const auto idx = stopped) {
+    const fs::path trace = work / "stopped.trace";
+    static_cast<void>(
+        run({da->string(), "--max-ops", o.max_ops, "--diff-dump", o.seed, std::to_string(*idx), trace.string()}));
+    const int va = run({da->string(), "--replay-trace", trace.string()});
+    const int vb = run({db->string(), "--replay-trace", trace.string()});
+    if (va == 80 || va == 2 || vb == 80 || vb == 2) {
+      std::printf("styx: the Lean oracle crashed or failed on trace %llu; fix the spec first (replay with %s --replay-trace %s)\n",
+                  static_cast<unsigned long long>(*idx), da->c_str(), trace.c_str());
+      stop_failed = true;
+    } else if (stopped_both) {
+      std::printf("styx: both implementations fail on trace %llu (A exit %d, B exit %d)\n",
+                  static_cast<unsigned long long>(*idx), va, vb);
+      std::fflush(stdout);
+      static_cast<void>(run({da->string(), "--shrink", trace.string()}));
+      std::printf("styx: replay with %s --replay-trace %s.min\n", da->c_str(), trace.c_str());
+      stop_failed = true;
+    } else if (diverging.size() < o.keep_going) {
+      diverging.push_back(*idx);
+    }
+  }
   if (diverging.empty()) {
-    gate(4, "cross-impl differential", shared > 0 ? 1 : 0);
-    if (shared > 0) return kGateFailed;
+    gate(4, "cross-impl differential", stop_failed ? 1 : 0);
+    if (stop_failed) return kGateFailed;
     std::printf("styx: %llu traces, %s and %s agree\n", static_cast<unsigned long long>(runs),
                 impl_a.filename().c_str(), impl_b.filename().c_str());
     return 0;
@@ -913,6 +937,16 @@ int main(int argc, char** argv) try {
     }
   }
   if (o.impl.empty() || o.type.empty() || !valid_spec_name(o.spec)) return usage();
+  if (!o.known.empty() && o.backend == "libfuzzer") {
+    std::fprintf(stderr, "styx: --known needs the prng or hybrid backend\n");
+    return kUsage;
+  }
+  for (const auto& d : o.known) {
+    if (!fs::is_directory(d)) {
+      std::fprintf(stderr, "styx: --known directory %s not found\n", d.c_str());
+      return kUsage;
+    }
+  }
   for (const std::string& n : {o.runs, o.fuzz_runs, o.seed, o.max_ops}) {
     if (n.empty() || n.find_first_not_of("0123456789") != std::string::npos) return usage();
   }

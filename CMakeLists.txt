@@ -281,7 +281,7 @@ add_test(NAME m3_diff_both_crash_is_reported COMMAND styx check Csv.spec
          --type styx_test::Csv --impl-b ${PROJECT_SOURCE_DIR}/cpp/testdata/spec_input/csv.hpp --type-b styx_test::Csv
          -D CSV_CRASH_MUTANT --runs 2000 --work ${CMAKE_BINARY_DIR}/m3/diff_crash)
 set_tests_properties(m3_diff_both_crash_is_reported PROPERTIES
-  PASS_REGULAR_EXPRESSION "the recording of both implementations stopped at trace [0-9]+")
+  PASS_REGULAR_EXPRESSION "the recording of both implementations stopped at trace [0-9]+.*both implementations fail on trace [0-9]+ \\(A exit 79, B exit 79\\).*shrunk to 1 op")
 add_test(NAME m3_diff_known_skips_classes COMMAND styx check Csv.spec
          --spec-root ${PROJECT_SOURCE_DIR}/cpp/testdata/spec_input --impl ${PROJECT_SOURCE_DIR}/cpp/testdata/spec_input/csv.hpp
          --type styx_test::Csv --impl-b ${PROJECT_SOURCE_DIR}/cpp/testdata/spec_input/csv_variant.hpp
