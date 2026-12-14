@@ -4,9 +4,9 @@
 #include <unistd.h>
 
 #include <algorithm>
-#include <charconv>
 #include <cctype>
 #include <cerrno>
+#include <charconv>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -29,6 +29,15 @@ namespace fs = std::filesystem;
 constexpr int kGateFailed = 3;
 constexpr int kUsage = 64;
 
+std::optional<std::uint64_t> parse_u64(std::string_view s) {
+  if (s.empty()) return std::nullopt;
+  std::uint64_t v = 0;
+  const auto* end = s.data() + s.size();
+  const auto [ptr, ec] = std::from_chars(s.data(), end, v);
+  if (ec != std::errc{} || ptr != end) return std::nullopt;
+  return v;
+}
+
 struct Options {
   std::string spec;
   std::string impl;
@@ -38,6 +47,10 @@ struct Options {
   std::string fuzz_runs = "50000";
   std::string seed = "0";
   std::string max_ops = "64";
+  bool runs_set = false;
+  bool max_ops_set = false;
+  std::size_t threads = 1;
+  std::string linearize_steps = "200000";
   bool forbid_allocs = false;
   std::size_t keep_going = 1;
   std::optional<std::string> work;
@@ -463,6 +476,109 @@ std::string driver_source(const std::string& impl, const std::string& snake, con
          "extern \"C\" const char* __ubsan_default_options() { return \"halt_on_error=1:abort_on_error=0:exitcode=78:print_stacktrace=1\"; }\n";
 }
 
+std::string tsan_driver_source(const std::string& impl, const std::string& snake, const std::string& type) {
+  return "#include \"" + impl + "\"\n#include \"" + snake + "_harness.hpp\"\n#include \"styx_check.hpp\"\n\n" +
+         "using StyxHarness = styx::" + snake + "::Harness;\nusing StyxImpl = " + type + ";\n\n" +
+         "std::vector<std::uint8_t> styx::" + snake + "::spec_input(const spec::Op& op) {\n" +
+         "  return styx::check::spec_input(styx::encode_bytes(op));\n}\n\n" +
+         "int main(int argc, char** argv) { return styx::check::main<StyxHarness, StyxImpl>(argc, argv); }\n\n" +
+         "extern \"C\" const char* __tsan_default_options() {\n" +
+         "  return \"halt_on_error=1:abort_on_error=0:exitcode=76:second_deadlock_stack=1\";\n}\n";
+}
+
+int run_concurrent(const Options& o, const fs::path& impl, const std::string& snake,
+                   const std::vector<std::string>& flags, const fs::path& oracle_dir, const fs::path& lake_dir,
+                   const fs::path& work) {
+  const std::string conc_runs = o.runs_set ? o.runs : "2000";
+  const std::string conc_max_ops = o.max_ops_set ? o.max_ops : "24";
+  const std::string threads_str = std::to_string(o.threads);
+
+  std::vector<std::string> base_san{"-O1", "-g", "-fno-omit-frame-pointer", "-fno-sanitize-recover=all", "-pthread",
+                                    "-DSTYX_SANITIZED",
+                                    "-D_LIBCPP_HARDENING_MODE=_LIBCPP_HARDENING_MODE_EXTENSIVE"};
+  std::vector<std::string> link{
+      "-L" + oracle_dir.string(), "-lstyx_oracle_" + snake,
+#if defined(__APPLE__)
+      "-Wl,-rpath," + oracle_dir.string(), "-Wl,-rpath," + std::string(STYX_LEAN_LIBDIR)
+#else
+      "-Wl,-rpath," + oracle_dir.string() + ":" + STYX_LEAN_LIBDIR
+#endif
+  };
+  for (const auto& l : o.links) link.push_back(fs::exists(l) ? fs::absolute(l).string() : l);
+
+  const fs::path tsan_tu = work / "driver_tsan.cpp";
+  write_text_if_changed(tsan_tu, tsan_driver_source(impl.string(), snake, o.type));
+  const fs::path driver_tsan = work / "driver_tsan";
+  std::vector<std::string> build_tsan{STYX_CXX, tsan_tu.string(), "-o", driver_tsan.string(), "-fsanitize=thread"};
+  build_tsan.insert(build_tsan.end(), flags.begin(), flags.end());
+  build_tsan.insert(build_tsan.end(), base_san.begin(), base_san.end());
+  build_tsan.insert(build_tsan.end(), link.begin(), link.end());
+  if (run(build_tsan) != 0) {
+    gate(4, "concurrent check", 1);
+    return kGateFailed;
+  }
+
+  const fs::path asan_tu = work / "driver.cpp";
+  write_text_if_changed(asan_tu, driver_source(impl.string(), snake, o.type, conc_max_ops));
+  const fs::path driver_asan = work / "driver";
+  std::vector<std::string> build_asan{STYX_CXX, asan_tu.string(), "-o", driver_asan.string(),
+                                      "-fsanitize=address,undefined"};
+  build_asan.insert(build_asan.end(), flags.begin(), flags.end());
+  build_asan.insert(build_asan.end(), base_san.begin(), base_san.end());
+  if (o.forbid_allocs) build_asan.emplace_back("-DSTYX_FORBID_ALLOCS");
+  build_asan.insert(build_asan.end(), link.begin(), link.end());
+  if (run(build_asan) != 0) {
+    gate(4, "concurrent check", 1);
+    return kGateFailed;
+  }
+
+  const fs::path work_art = work / "failure.work";
+  const fs::path hist_art = work / "failure.hist";
+  const fs::path min_work = work_art.string() + ".min";
+  const fs::path min_hist = hist_art.string() + ".min";
+  std::error_code ec;
+
+  const auto run_pass = [&](const fs::path& bin, const char* label) -> int {
+    fs::remove(work_art, ec);
+    fs::remove(hist_art, ec);
+    fs::remove(min_work, ec);
+    fs::remove(min_hist, ec);
+    int rc = run({bin.string(), "--threads", threads_str, "--seed", o.seed, "--runs", conc_runs, "--max-ops",
+                  conc_max_ops, "--linearize-steps", o.linearize_steps, "--artifact", work_art.string(),
+                  "--history-out", hist_art.string()});
+    if (rc == 0) return 0;
+    if ((rc == 76 || rc == 77 || rc == 78 || rc == 79 || rc == 80 || rc >= 128) && fs::exists(work_art)) {
+      static_cast<void>(run({bin.string(), "--shrink-workload", work_art.string(), "--threads", threads_str,
+                             "--linearize-steps", o.linearize_steps, "--history-out", min_hist.string()}));
+    }
+    gate(4, "concurrent check", rc);
+    std::printf("styx: concurrent pass (%s) failed with exit %d\n", label, rc);
+    if (rc == 80 && (fs::exists(min_work) || fs::exists(work_art))) {
+      std::printf("styx: the Lean oracle crashed on this workload; the implementation was not at fault\n");
+    } else if (rc == 1 && fs::exists(min_hist)) {
+      std::printf("styx: minimal concurrent counterexample (timeline & linearizability diagnosis)\n");
+      std::fflush(stdout);
+      static_cast<void>(run({STYX_LAKE, "exe", "styx-codegen", "--explain-history", o.spec, min_hist.string(),
+                             o.linearize_steps},
+                            lake_dir.string()));
+      std::printf("styx: replay history with %s --replay-history %s --linearize-steps %s\n", bin.c_str(),
+                  min_hist.c_str(), o.linearize_steps.c_str());
+    }
+    const fs::path& replay_work = fs::exists(min_work) ? min_work : work_art;
+    if (fs::exists(replay_work)) {
+      std::printf("styx: replay workload with %s --replay-workload %s --threads %s --retries 8 --linearize-steps %s\n",
+                  bin.c_str(), replay_work.c_str(), threads_str.c_str(), o.linearize_steps.c_str());
+    }
+    std::fflush(stdout);
+    return rc;
+  };
+
+  if (const int rc = run_pass(driver_tsan, "tsan"); rc != 0) return rc;
+  if (const int rc = run_pass(driver_asan, "asan+ubsan"); rc != 0) return rc;
+  gate(4, "concurrent check", 0);
+  return 0;
+}
+
 int run_diff(const Options& o, const fs::path& gen, const std::string& snake, const fs::path& oracle_dir,
              const fs::path& lake_dir, const fs::path& work) {
   const fs::path impl_a = fs::absolute(o.impl);
@@ -732,6 +848,8 @@ int check(const Options& o) {
   tidy.insert(tidy.end(), flags.begin(), flags.end());
   if (!gate(3, "safe-subset lint", run(tidy))) return kGateFailed;
 
+  if (o.threads > 1) return run_concurrent(o, impl, snake, flags, oracle_dir, lake_dir, work);
+
   const fs::path driver_tu = work / "driver.cpp";
   write_text_if_changed(
       driver_tu,
@@ -919,17 +1037,11 @@ int scaffold(std::string_view kind, const std::string& name, const fs::path& dir
   return 0;
 }
 
-bool is_u64(const std::string& s) {
-  std::uint64_t v = 0;
-  const char* end = s.data() + s.size();
-  const auto [ptr, ec] = std::from_chars(s.data(), end, v);
-  return !s.empty() && ec == std::errc{} && ptr == end;
-}
-
 int usage() {
   std::fprintf(stderr,
                "usage: styx new parser|machine <Name> [--dir DIR]\n"
                "       styx check <Spec.decl> --impl <header> --type <C++ type> [--backend hybrid|prng|libfuzzer]\n"
+               "                  [--threads N] [--linearize-steps N]\n"
                "                  [--runs N] [--fuzz-runs N] [--seed N] [--max-ops N] [--keep-going N] [--forbid-allocs]\n"
                "                  [--work DIR] [--spec-root DIR] [-D NAME[=VALUE]]... [-I DIR]...\n"
                "                  [--link FILE|FLAG]...\n"
@@ -965,15 +1077,24 @@ int main(int argc, char** argv) try {
       o.backend = v;
     } else if (a == "--runs") {
       o.runs = v;
+      o.runs_set = true;
     } else if (a == "--fuzz-runs") {
       o.fuzz_runs = v;
     } else if (a == "--seed") {
       o.seed = v;
     } else if (a == "--max-ops") {
       o.max_ops = v;
+      o.max_ops_set = true;
+    } else if (a == "--threads") {
+      const auto n = parse_u64(v);
+      if (!n || *n < 1 || *n > 64) return usage();
+      o.threads = static_cast<std::size_t>(*n);
+    } else if (a == "--linearize-steps") {
+      o.linearize_steps = v;
     } else if (a == "--keep-going") {
-      if (!is_u64(v)) return usage();
-      o.keep_going = std::max<std::size_t>(1, std::stoull(v));
+      const auto n = parse_u64(v);
+      if (!n) return usage();
+      o.keep_going = std::max<std::size_t>(1, static_cast<std::size_t>(*n));
     } else if (a == "--work") {
       o.work = v;
     } else if (a == "--spec-root") {
@@ -1009,8 +1130,26 @@ int main(int argc, char** argv) try {
       return kUsage;
     }
   }
-  for (const std::string& n : {o.runs, o.fuzz_runs, o.seed, o.max_ops}) {
-    if (!is_u64(n)) return usage();
+  for (const std::string& n : {o.runs, o.fuzz_runs, o.seed, o.max_ops, o.linearize_steps}) {
+    if (!parse_u64(n)) return usage();
+  }
+  if (o.threads > 1) {
+    if (!o.impl_b.empty()) {
+      std::fprintf(stderr, "styx: --threads > 1 cannot be combined with --impl-b\n");
+      return kUsage;
+    }
+    if (o.keep_going > 1) {
+      std::fprintf(stderr, "styx: --threads > 1 cannot be combined with --keep-going > 1\n");
+      return kUsage;
+    }
+    if (!o.known.empty()) {
+      std::fprintf(stderr, "styx: --threads > 1 cannot be combined with --known\n");
+      return kUsage;
+    }
+    if (o.backend == "libfuzzer") {
+      std::fprintf(stderr, "styx: --threads > 1 cannot be combined with --backend libfuzzer\n");
+      return kUsage;
+    }
   }
   return check(o);
 } catch (const std::exception& e) {

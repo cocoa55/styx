@@ -39,7 +39,7 @@ Imports compiled `.olean` and emits **only** C++23:
 - `<name>_harness.hpp`: self-contained `styx::ByteCursor` (no `FuzzedDataProvider`), `decode_trace`, `execute_trace`, golden wire tests, and AST-driven structural mutation tests.
 - Trace bytes: `Config` then `Op`s to end of input. Transcript: `0x00 Observable (Response Observable)*`, or `0x01 InitErr`; Lean's `StateMachineSpec.transcript` is the reference.
 
-## 4. Transactional 6-Function C ABI (`styx_ffi_bridge.c`)
+## 4. Transactional 7-Function C ABI (`styx_ffi_bridge.c`)
 ```c
 typedef int32_t styx_status;  /* STYX_INIT_REJECTED = 1, STYX_OK = 0, STYX_ERR_HANDLE = -1,
                                  STYX_ERR_DECODE = -2, STYX_ERR_BUF_TOO_SMALL = -3, STYX_ERR_INTERNAL = -4 */
@@ -48,6 +48,7 @@ styx_status styx_oracle_init(const uint8_t* cfg, size_t len, uint64_t* out_handl
 styx_status styx_oracle_step(uint64_t h, const uint8_t* op, size_t len, uint8_t* out, size_t* out_len);
 styx_status styx_oracle_observe(uint64_t h, uint8_t* out, size_t* out_len);
 styx_status styx_oracle_input(const uint8_t* op, size_t len, uint8_t* out, size_t* out_len);
+styx_status styx_oracle_linearize(const uint8_t* hist, size_t len, uint64_t max_steps, uint8_t* out, size_t* out_len);
 void    styx_oracle_free(uint64_t h);
 ```
 - Init sequence: `lean_initialize_runtime_module()` → `runtime_initialize_<pkg>_<Entry>(1)` (as of Lean 4.36: no world arg, symbol is package-prefixed; spec modules are Lean `module`s that `meta import` the deriving handler, so the runtime initializer never pulls in the Lean compiler) → `lean_io_mark_end_initialization()`.
@@ -70,6 +71,7 @@ void    styx_oracle_free(uint64_t h);
 - **Parser specs:** `Styx/Stream.lean` gives `Verdict` (`strict`, `lenient` for RFC MAY/SHOULD choices, `invalid`) and `StreamRules Item Out`. `StreamRules.accepts` checks a parser's outputs for a stream of items. Strict items must match `exact`. Lenient items may be rejected, or accepted if `loose` holds. The parser must stop at or before the first invalid item, and must produce nothing after an item that `closes` the stream. With `mayRejectValid := false`, rejecting a strict item is also a failure.
 - **Single-message parser specs:** `Styx/Parser.lean` gives `Parser.spec input rules` for a decoder that reads one message from a byte string and answers `Reply.result status payload rest`. `Rules.allows` accepts `done` only when payload and rest equal the `strict` or `lenient` reference outcome, `incomplete` only when a reference says `incomplete`, and `failed` when a reference says `bad` or `mayReject` is set. Use `StreamRules` when the input is a sequence of independently judged items; use `Parser.Rules` when the question is where one message ends.
 - `--explain` prints byte lists of 3 or more values that contain a letter and only text bytes as escaped strings (`\"GET /a\\r\\n\"`).
+- **Concurrent linearizability (`--threads N`):** Runs the same sequential `StateMachineSpec` or `RelationalSpec` across `N` worker threads using a persistent thread pool, header-only TSan-safe spin barrier, monotonic `steady_clock` timestamps (zero shared atomic clock synchronization), and mixed single-wave / multi-wave jitter bursts. Gate 4 runs both a **TSan** binary (`-fsanitize=thread`, `exitcode=76`) and an **ASan+UBSan** binary (`--forbid-allocs`, quiescent `check_invariants()`). Role-restricted adapters (e.g. SPSC) opt in via `static bool allows_op(std::size_t tid, std::size_t num_threads, const spec::Op&)`. Post-join histories are checked inside Lean (`Styx/Linearize.lean` frontier WGL with `(pos, state)` memoization and proved `checkHistory_sound` / `decodeHistory_encodeHistory` / `decodeVerdict_encodeVerdict`). Failures shrink workloads (`failure.work.min`) and capture real failing histories (`failure.hist.min`) explained as ASCII swimlane timelines by `styx-codegen --explain-history`.
 - **Spec-built input:** for a parser or codec, declare `instance : SpecInput Op := ⟨fun op => ...⟩` in the spec to build the raw input bytes from the structured op. The adapter calls `styx::<snake>::spec_input(op)` (declared in the contract, defined in the driver) to get those bytes, so it never rebuilds them, and the explanation prints them as an `input` line under each op. If the spec has no instance, the call exits 2.
 
 ## 6. Registering a Spec

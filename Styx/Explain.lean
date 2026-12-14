@@ -1,12 +1,14 @@
 module
 
 public import Styx.Spec
+public import Styx.Linearize
 
 @[expose] public section
 
 namespace Styx.Explain
 
 open WireCodec
+open Styx.Linearize
 
 variable {Config State Op Response Observable InitErr : Type}
   [WireCodec Config] [WireCodec Op] [WireCodec Response] [WireCodec Observable] [WireCodec InitErr]
@@ -197,5 +199,129 @@ def explainRelational (spec : RelationalSpec Config State Op Response Observable
           out := out ++ "      impl  (no output: crashed or threw here)   <-- diverges\n"
           diverged := true
     return out
+
+def fmtRefs (refs : Array OpRef) : String :=
+  if refs.isEmpty then "(empty)"
+  else " -> ".intercalate (refs.toList.map fun r => s!"T{r.tid}#{r.seq}")
+
+def timelineBounds {Op Response : Type} (threads : Array (Array (RecordedOp Op Response))) :
+    Option (UInt64 × UInt64) :=
+  Id.run do
+    let mut bounds : Option (UInt64 × UInt64) := none
+    for ops in threads do
+      for e in ops do
+        let eLo := if e.invTs ≤ e.retTs then e.invTs else e.retTs
+        let eHi := if e.invTs ≤ e.retTs then e.retTs else e.invTs
+        bounds := match bounds with
+          | none => some (eLo, eHi)
+          | some (lo, hi) =>
+            some (if eLo < lo then eLo else lo, if eHi > hi then eHi else hi)
+    return bounds
+
+def renderBar (width : Nat) (minTs maxTs invTs retTs : UInt64) : String := Id.run do
+  let w := if width < 4 then 4 else width
+  if invTs > retTs then
+    return String.ofList (List.replicate w '!')
+  let span := maxTs.toNat - minTs.toNat
+  let (c0, c1) :=
+    if span == 0 then (0, 0)
+    else
+      let a := ((invTs.toNat - minTs.toNat) * (w - 1)) / span
+      let b := ((retTs.toNat - minTs.toNat) * (w - 1)) / span
+      (min a (w - 1), min (max a b) (w - 1))
+  let mut s := ""
+  for col in [0:w] do
+    if col < c0 || col > c1 then s := s.push '.'
+    else if col == c0 && col == c1 then s := s.push '|'
+    else if col == c0 then s := s.push '['
+    else if col == c1 then s := s.push ']'
+    else s := s.push '='
+  return s
+
+def explainHistoryCore {Config Op Response Observable InitErr : Type}
+    [WireCodec Config] [WireCodec Op] [WireCodec Response] [WireCodec Observable] [WireCodec InitErr]
+    [Repr Config] [Repr Op] [Repr Response] [Repr Observable] [Repr InitErr] [SpecInput? Op]
+    (histBytes : List UInt8)
+    (maxSteps : Nat)
+    (check : History Config Op Response Observable InitErr → Nat → Verdict Op Response Observable InitErr) :
+    String := Id.run do
+  let hist ← match decodeHistory (Config := Config) (Op := Op) (Response := Response)
+      (Observable := Observable) (InitErr := InitErr) histBytes with
+    | .error e => return s!"styx explain-history: cannot decode history ({e})\n"
+    | .ok h => pure h
+  let mut out := s!"config {fmt hist.config}\n"
+  match hist.outcome with
+  | .rejected err =>
+    out := out ++ s!"init  impl  rejected {fmt err}\n"
+  | .started initObs threads finalObs =>
+    out := out ++ s!"init  impl  observe {fmt initObs}\n"
+    let (minTs, maxTs) := (timelineBounds threads).getD (0, 0)
+    for t in [0:threads.size] do
+      if let some ops := threads[t]? then
+        out := out ++ s!"thread {t} ({ops.size} op(s)):\n"
+        for s in [0:ops.size] do
+          if let some e := ops[s]? then
+            let bar := renderBar 32 minTs maxTs e.invTs e.retTs
+            let tag := s!"T{t}#{s}"
+            let pad := String.ofList (List.replicate (if tag.length < 6 then 6 - tag.length else 1) ' ')
+            out := out ++ s!"  {tag}{pad} {bar}  [{e.invTs}..{e.retTs}]  {fmt e.op} -> {fmt e.resp}\n"
+            out := out ++ inputLine e.op
+    out := out ++ s!"end   impl  observe {fmt finalObs}\n"
+  match check hist maxSteps with
+  | .linearizable witness =>
+    out := out ++ "verdict: linearizable\n"
+    out := out ++ s!"  witness: {fmtRefs witness}\n"
+  | .unknown =>
+    out := out ++ s!"verdict: unknown (step budget {maxSteps} exhausted)\n"
+  | .malformedHistory reason =>
+    out := out ++ s!"verdict: malformed history ({reason})\n"
+  | .nonLinearizable detail =>
+    out := out ++ "verdict: NOT linearizable\n"
+    match detail with
+    | .initRejectedMismatch specErr implErr =>
+      out := out ++ s!"  init  spec  rejected {fmt specErr}\n"
+      out := out ++ s!"        impl  rejected {fmt implErr}   <-- diverges\n"
+    | .initExpectedReject specErr implObs =>
+      out := out ++ s!"  init  spec  rejected {fmt specErr}\n"
+      out := out ++ s!"        impl  observe {fmt implObs}   <-- diverges\n"
+    | .initUnexpectedReject specObs implErr =>
+      out := out ++ s!"  init  spec  observe {fmt specObs}\n"
+      out := out ++ s!"        impl  rejected {fmt implErr}   <-- diverges\n"
+    | .initObsMismatch specObs implObs =>
+      out := out ++ s!"  init  spec  observe {fmt specObs}\n"
+      out := out ++ s!"        impl  observe {fmt implObs}   <-- diverges\n"
+    | .stuckAtFrontier prefixOps obsAtPrefix ready =>
+      out := out ++ s!"  longest valid prefix ({prefixOps.size} op(s)): {fmtRefs prefixOps}\n"
+      out := out ++ s!"  spec observe after prefix: {fmt obsAtPrefix}\n"
+      out := out ++ "  stuck frontier (no ready op can advance):\n"
+      for rf in ready do
+        out := out ++ s!"    T{rf.tid}#{rf.seq}  {fmt rf.op}\n"
+        out := out ++ inputLine rf.op
+        match rf.expected with
+        | some exp => out := out ++ s!"      spec  {fmt exp}\n"
+        | none => out := out ++ "      spec  REJECTED by check(state, op, resp)\n"
+        out := out ++ s!"      impl  {fmt rf.actual}   <-- blocks linearization\n"
+    | .quiescentObserveMismatch witness expectedObs actualObs =>
+      out := out ++ s!"  all {witness.size} op(s) linearized: {fmtRefs witness}\n"
+      out := out ++ "  quiescent observe mismatch:\n"
+      out := out ++ s!"    spec  {fmt expectedObs}\n"
+      out := out ++ s!"    impl  {fmt actualObs}   <-- diverges\n"
+  return out
+
+def explainHistory {Config State Op Response Observable InitErr : Type}
+    [WireCodec Config] [WireCodec Op] [WireCodec Response] [WireCodec Observable] [WireCodec InitErr]
+    [Repr Config] [Repr Op] [Repr Response] [Repr Observable] [Repr InitErr] [SpecInput? Op]
+    [StateEq? State] [StateHash? State]
+    (spec : StateMachineSpec Config State Op Response Observable InitErr)
+    (hist : List UInt8) (maxSteps : Nat := 200000) : String :=
+  explainHistoryCore hist maxSteps (fun h n => checkHistory spec h n)
+
+def explainHistoryRelational {Config State Op Response Observable InitErr : Type}
+    [WireCodec Config] [WireCodec Op] [WireCodec Response] [WireCodec Observable] [WireCodec InitErr]
+    [Repr Config] [Repr Op] [Repr Response] [Repr Observable] [Repr InitErr] [SpecInput? Op]
+    [StateEq? State] [StateHash? State]
+    (spec : RelationalSpec Config State Op Response Observable InitErr)
+    (hist : List UInt8) (maxSteps : Nat := 200000) : String :=
+  explainHistoryCore hist maxSteps (fun h n => checkHistoryRelational spec h n)
 
 end Styx.Explain

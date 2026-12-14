@@ -12,8 +12,10 @@
 #include <unistd.h>
 
 #include <cxxabi.h>
+#include <pthread.h>
 
 #include <algorithm>
+#include <atomic>
 #include <charconv>
 #include <filesystem>
 #include <functional>
@@ -25,6 +27,7 @@
 #include <exception>
 #include <fstream>
 #include <iterator>
+#include <memory>
 #include <optional>
 #include <span>
 #include <string>
@@ -74,11 +77,38 @@ inline void oracle_runtime_init() {
   }
 }
 
-inline int g_alloc_guard_depth = 0;
-inline std::uint64_t g_forbidden_allocs = 0;
+struct AllocGuardState {
+  int depth = 0;
+  std::uint64_t forbidden = 0;
+};
+
+inline pthread_key_t g_alloc_key{};
+inline std::atomic<bool> g_alloc_key_ready{false};
+inline thread_local bool g_in_worker = false;
+
+[[nodiscard]] inline AllocGuardState* current_alloc_state() noexcept {
+  if (!g_alloc_key_ready.load(std::memory_order_acquire)) return nullptr;
+  return static_cast<AllocGuardState*>(pthread_getspecific(g_alloc_key));
+}
+
+inline void register_alloc_state(AllocGuardState* st) noexcept {
+  if (g_alloc_key_ready.load(std::memory_order_acquire)) {
+    static_cast<void>(pthread_setspecific(g_alloc_key, st));
+  }
+}
+
+[[nodiscard]] inline AllocGuardState& ensure_thread_alloc_state() noexcept {
+  static thread_local AllocGuardState st;
+  if (g_alloc_key_ready.load(std::memory_order_acquire) && pthread_getspecific(g_alloc_key) == nullptr) {
+    static_cast<void>(pthread_setspecific(g_alloc_key, &st));
+  }
+  return st;
+}
 
 inline void on_forbidden_malloc(const volatile void*, std::size_t) noexcept {
-  if (g_alloc_guard_depth > 0) ++g_forbidden_allocs;
+  if (AllocGuardState* st = current_alloc_state()) {
+    if (st->depth > 0) ++st->forbidden;
+  }
 }
 
 inline void on_forbidden_free(const volatile void*) noexcept {}
@@ -86,6 +116,8 @@ inline void on_forbidden_free(const volatile void*) noexcept {}
 inline void install_alloc_hook_once() {
 #if defined(STYX_SANITIZED) && defined(STYX_FORBID_ALLOCS)
   static const bool installed = [] {
+    if (pthread_key_create(&g_alloc_key, nullptr) != 0) return false;
+    g_alloc_key_ready.store(true, std::memory_order_release);
     return __sanitizer_install_malloc_and_free_hooks(on_forbidden_malloc, on_forbidden_free) == 1;
   }();
   static_cast<void>(installed);
@@ -95,18 +127,24 @@ inline void install_alloc_hook_once() {
 struct AllocGuard {
   AllocGuard() noexcept {
 #if defined(STYX_FORBID_ALLOCS)
-    g_forbidden_allocs = 0;
-    ++g_alloc_guard_depth;
+    AllocGuardState& st = ensure_thread_alloc_state();
+    st.forbidden = 0;
+    ++st.depth;
 #endif
   }
   ~AllocGuard() noexcept {
 #if defined(STYX_FORBID_ALLOCS)
-    --g_alloc_guard_depth;
+    --ensure_thread_alloc_state().depth;
 #endif
   }
   AllocGuard(const AllocGuard&) = delete;
   AllocGuard& operator=(const AllocGuard&) = delete;
 };
+
+[[nodiscard]] inline std::uint64_t thread_forbidden_allocs() noexcept {
+  if (const AllocGuardState* st = current_alloc_state()) return st->forbidden;
+  return 0;
+}
 
 template <class Impl>
 [[nodiscard]] bool check_whitebox_invariants(const Impl& machine) {
@@ -123,6 +161,7 @@ template <class Impl>
     case kAllocForbidden: return "forbidden hot-path allocation";
     case kOracleError: return "oracle error";
     case kOracleCrash: return "Lean oracle crash";
+    case 76: return "data race";
     default: return "failure";
   }
 }
@@ -266,7 +305,7 @@ template <class H, class Impl, class Sink>
     AllocGuard guard;
     obs0 = std::as_const(machine).observe();
   }
-  if (g_forbidden_allocs > 0) {
+  if (thread_forbidden_allocs() > 0) {
     out.fault = kAllocForbidden;
     out.fault_step = 0;
     return out;
@@ -283,7 +322,7 @@ template <class H, class Impl, class Sink>
       resp = machine.step(op);
       obs = std::as_const(machine).observe();
     }
-    if (g_forbidden_allocs > 0) {
+    if (thread_forbidden_allocs() > 0) {
       out.fault = kAllocForbidden;
       out.fault_step = i + 1;
       return out;
@@ -367,14 +406,19 @@ class OracleHandle {
 };
 
 [[nodiscard]] inline Bytes spec_input(const Bytes& op) {
+  if (g_in_worker) {
+    std::fputs("styx: spec_input() cannot be called from concurrent worker threads\n", stderr);
+    std::_Exit(kOracleError);
+  }
   oracle_runtime_init();
-  const int depth = g_alloc_guard_depth;
-  g_alloc_guard_depth = 0;
+  AllocGuardState* st = current_alloc_state();
+  const int depth = st != nullptr ? st->depth : 0;
+  if (st != nullptr) st->depth = 0;
   Bytes out;
   const std::int32_t status = OracleHandle::call(out, [&](std::uint8_t* buf, std::size_t* len) {
     return styx_oracle_input(op.data(), op.size(), buf, len);
   });
-  g_alloc_guard_depth = depth;
+  if (st != nullptr) st->depth = depth;
   if (status != STYX_OK) {
     std::fputs("styx: the adapter called spec_input(), but the spec has no SpecInput instance for its Op type\n", stderr);
     std::_Exit(kOracleError);
@@ -526,7 +570,7 @@ template <class H, class Impl>
     AllocGuard guard;
     obs0 = std::as_const(machine).observe();
   }
-  if (g_forbidden_allocs > 0) return {kAllocForbidden, 0};
+  if (thread_forbidden_allocs() > 0) return {kAllocForbidden, 0};
   Bytes actual_head{0};
   append(actual_head, obs0);
   if (actual_head != expected_head) return {kMismatch, 0};
@@ -540,7 +584,7 @@ template <class H, class Impl>
       resp = machine.step(op);
       obs = std::as_const(machine).observe();
     }
-    if (g_forbidden_allocs > 0) return {kAllocForbidden, i + 1};
+    if (thread_forbidden_allocs() > 0) return {kAllocForbidden, i + 1};
     if (!check_whitebox_invariants(std::as_const(machine))) return {kInvariantFailed, i + 1};
 
     Bytes payload;
@@ -1104,15 +1148,28 @@ int diff_dump(std::uint64_t seed, std::uint64_t index, std::uint64_t max_ops, co
   return kPass;
 }
 
+}
+
+#include "styx_concurrent.hpp"
+
+namespace styx::check {
+
 template <class H, class Impl>
 int main(int argc, char** argv) {
   std::vector<std::string_view> args(argv + 1, argv + argc);
   std::uint64_t seed = 0;
   std::uint64_t runs = 10000;
   std::uint64_t max_ops = 64;
+  std::uint64_t threads = 1;
+  std::uint64_t linearize_steps = 200000;
+  std::uint64_t retries = 1;
   std::optional<std::string> replay_path;
   std::optional<std::string> shrink_path;
   std::optional<std::string> transcript_path;
+  std::optional<std::string> replay_history_path;
+  std::optional<std::string> replay_workload_path;
+  std::optional<std::string> shrink_workload_path;
+  std::string history_out;
   int diff_mode = 0;
   std::uint64_t diff_p0 = 0;
   std::uint64_t diff_p1 = 0;
@@ -1157,15 +1214,32 @@ int main(int argc, char** argv) {
       transcript_path = std::string(args[++i]);
     } else if (a == "--shrink" && has_value) {
       shrink_path = std::string(args[++i]);
+    } else if (a == "--replay-history" && has_value) {
+      replay_history_path = std::string(args[++i]);
+    } else if (a == "--replay-workload" && has_value) {
+      replay_workload_path = std::string(args[++i]);
+    } else if (a == "--shrink-workload" && has_value) {
+      shrink_workload_path = std::string(args[++i]);
+    } else if (a == "--history-out" && has_value) {
+      history_out = std::string(args[++i]);
     } else if (a == "--artifact" && has_value) {
       g_artifact = std::string(args[++i]);
-    } else if ((a == "--seed" || a == "--runs" || a == "--max-ops") && has_value) {
+    } else if ((a == "--seed" || a == "--runs" || a == "--max-ops" || a == "--threads" || a == "--linearize-steps" ||
+                a == "--retries") &&
+               has_value) {
       const auto v = parse_u64(args[++i]);
       if (!v) return kUsage;
-      (a == "--seed" ? seed : a == "--runs" ? runs : max_ops) = *v;
+      if (a == "--seed") seed = *v;
+      else if (a == "--runs") runs = *v;
+      else if (a == "--max-ops") max_ops = *v;
+      else if (a == "--threads") threads = *v;
+      else if (a == "--linearize-steps") linearize_steps = *v;
+      else retries = *v;
     } else {
-      std::fprintf(stderr, "usage: [--seed N] [--runs N] [--max-ops N] [--artifact FILE] "
-                           "[--replay-trace FILE [--impl-transcript OUT]] [--shrink FILE]\n");
+      std::fprintf(stderr, "usage: [--seed N] [--runs N] [--max-ops N] [--threads N] [--linearize-steps N]\n"
+                           "       [--artifact FILE] [--history-out FILE] [--replay-trace FILE [--impl-transcript OUT]]\n"
+                           "       [--shrink FILE] [--replay-history FILE] [--replay-workload FILE [--retries N]]\n"
+                           "       [--shrink-workload FILE]\n");
       return kUsage;
     }
   }
@@ -1178,6 +1252,29 @@ int main(int argc, char** argv) {
   if (diff_mode == 3) return diff_key_file<H, Impl>(diff_trace, diff_file);
   if (diff_mode == 4) return diff_shrink<H, Impl>(diff_trace, diff_other, diff_file);
   if (diff_mode == 2) return diff_dump<H>(diff_p0, diff_p1, max_ops, diff_file);
+  if (threads == 0 || threads > 64) return kUsage;
+  if (replay_history_path) {
+    g_artifact.clear();
+    return replay_history_file<H, Impl>(*replay_history_path, linearize_steps);
+  }
+  if (replay_workload_path) {
+    g_artifact.clear();
+    return replay_workload_file<H, Impl>(*replay_workload_path, static_cast<std::size_t>(threads),
+                                         static_cast<std::size_t>(retries), linearize_steps, history_out);
+  }
+  if (shrink_workload_path) {
+    g_artifact.clear();
+    return shrink_workload_and_report<H, Impl>(*shrink_workload_path, history_out,
+                                               static_cast<std::size_t>(std::max<std::uint64_t>(2, threads)),
+                                               linearize_steps);
+  }
+  if (threads > 1) {
+    if (replay_path || shrink_path || transcript_path) return kUsage;
+    const std::string work_path = g_artifact;
+    g_artifact.clear();
+    return run_concurrent_check<H, Impl>(seed, runs, max_ops, static_cast<std::size_t>(threads), linearize_steps,
+                                         work_path, history_out);
+  }
   if (replay_path) g_artifact.clear();
   if (replay_path && transcript_path) return write_transcript<H, Impl>(*replay_path, *transcript_path);
   if (replay_path) return replay<H, Impl>(*replay_path);

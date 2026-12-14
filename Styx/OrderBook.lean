@@ -54,13 +54,13 @@ structure Order where
   id : UInt64
   price : Int64
   qty : UInt32
-  deriving Repr, BEq, DecidableEq
+  deriving Repr, BEq, DecidableEq, Hashable
 
 structure State where
   maxOrders : UInt32
   bids : List Order
   asks : List Order
-  deriving Repr, BEq
+  deriving Repr, BEq, Hashable
 
 structure Sweep where
   book : List Order

@@ -1,6 +1,6 @@
 # styx
 
-`styx` is a Verification-Guided Development tool for C and C++23. You write a small specification and prove its invariants in Lean 4. `styx` generates a C++23 contract header, compiles the Lean model into a native shared library, and runs hybrid differential fuzzing against your implementation under AddressSanitizer and UndefinedBehaviorSanitizer.
+`styx` is a Verification-Guided Development tool for C and C++23. You write a small specification and prove its invariants in Lean 4. `styx` generates a C++23 contract header and compiles the Lean model into a native shared library. It then tests your implementation with sequential differential fuzzing or concurrent linearizability checking under ThreadSanitizer, AddressSanitizer, and UndefinedBehaviorSanitizer.
 
 Lean 4 runs only during builds and tests. Your shipped binary contains no Lean code and no Lean runtime.
 
@@ -33,7 +33,22 @@ Every `styx check` run executes four gates in order and stops at the first failu
 1. **Spec proof and audit.** `lake build` proves your Lean 4 invariants. `Styx.Audit` rejects `sorryAx`, `partial`, `unsafe`, `opaque`, and noncomputable definitions.
 2. **Contract compile.** `clang++ -std=c++23 -Wall -Wextra -Werror` checks your C++23 type against the generated contract header and its `Implementation` concept.
 3. **Safe-subset lint.** `clang-tidy` checks your implementation header against `.clang-tidy` to block raw owning pointers, C-style casts, and unchecked narrowing conversions.
-4. **Hybrid fuzzing, sanitizers, and shrinking.** The default `hybrid` backend runs a seeded PRNG with a per-trace `ValuePool` followed by coverage-guided `libFuzzer` over a transactional 5-function C ABI. It calls optional white-box `bool check_invariants() const` methods, enforces zero hot-path heap allocations under `--forbid-allocs`, links prebuilt third-party libraries via `--link FILE|FLAG`, and shrinks failures with structural shrinking (`Candidates<T>`) before byte-level delta debugging (`ddmin`). Crashes run on a 1 MiB alternate signal stack so implementation segfaults produce shrunk traces and Lean oracle crashes report exit code 80.
+4. **Hybrid fuzzing, sanitizers, and shrinking.** The default `hybrid` backend runs a seeded PRNG with a per-trace `ValuePool` followed by coverage-guided `libFuzzer` over a transactional 7-function C ABI. It calls optional white-box `bool check_invariants() const` methods, enforces zero hot-path heap allocations under `--forbid-allocs`, links prebuilt third-party libraries via `--link FILE|FLAG`, and shrinks failures with structural shrinking (`Candidates<T>`) before byte-level delta debugging (`ddmin`). Crashes run on a 1 MiB alternate signal stack so implementation segfaults produce shrunk traces and Lean oracle crashes report exit code 80.
+
+## Concurrent checking
+
+Pass `--threads N` to `styx check` to test a concurrent C++ implementation against an existing sequential `StateMachineSpec` or `RelationalSpec`. You do not need to change the specification.
+
+Gate 4 runs two passes:
+
+1. **ThreadSanitizer pass.** `styx` compiles the driver with `-fsanitize=thread` to catch data races, including missing acquire and release synchronization on non-atomic payloads.
+2. **AddressSanitizer and UndefinedBehaviorSanitizer pass.** `styx` compiles a second driver with `-fsanitize=address,undefined` to catch memory errors, undefined behavior, quiescent `check_invariants()` failures, and hot-path heap allocations under `--forbid-allocs`.
+
+Worker threads execute short bursts separated by a spin barrier and randomized micro-jitter. Each thread timestamps every call with `std::chrono::steady_clock` so the recorder adds no synchronization edges. After a burst completes, the main thread sends the recorded history and quiescent `observe()` snapshots to `Styx/Linearize.lean` over `styx_oracle_linearize`. The checker runs a bounded Wing, Gong, and Lowe search to verify that every operation appears to take effect atomically between its invocation and return. `checkHistory_sound` and `checkHistoryRelational_sound` prove witness soundness in Lean 4.
+
+If a data structure restricts which threads may call each operation, define `static bool allows_op(std::size_t tid, std::size_t num_threads, const spec::Op&)` on the adapter. For example, `cpp/upstream/spsc_queue_adapter.hpp` pins producer operations to thread 0 and consumer operations to thread 1.
+
+When a concurrent pass fails, `styx` shrinks the failing workload in `failure.work.min` to minimal operations and threads. For linearizability failures, `styx-codegen --explain-history` prints a per-thread timeline, the longest valid prefix, and the operations that blocked linearization.
 
 ## Comparing two implementations
 
@@ -51,6 +66,7 @@ Running `styx` against five open-source targets shows where a proven oracle beat
 - **`CRoaring` historical replay and audit.** On 32-bit historical commits, `styx` caught 4 of 8 targeted past bugs (`#933`, `#928`, `#889`, and `#944`) and wired `roaring_bitmap_internal_validate` directly into `check_invariants()`. Over 1.2M PRNG traces and 2M `libFuzzer` runs on `master` found no new bugs, because `CRoaring` already ships a `std::set` checker and runs on OSS-Fuzz.
 - **`llhttp` historical replay and version diff.** Written as a `RelationalSpec` HTTP/1.1 request model from RFC 9112, `styx` replayed past request-smuggling fixes and caught each within a handful of traces: the `Content-Length` trailing-space bug (CVE-2021-22959), the bare-LF chunk extension (CVE-2021-22960), and the bare-CR header line ending (CVE-2023-30589). Comparing llhttp 6.0.9 against 6.0.10 with `--impl-b` isolated a single-version fix that checking each version against the model could not, because both versions share many lenient behaviors.
 - **`aklomp/base64` SIMD audit.** Running all codec configurations under UBSan caught signed-shift undefined behavior (`1 << 31` in `lib/codec_choose.c`) on the first auto-detected AVX-512 trace. The fix is submitted upstream as [aklomp/base64#182](https://github.com/aklomp/base64/pull/182).
+- **`rigtorp/SPSCQueue` concurrent check.** Unmodified `rigtorp/SPSCQueue` passes 2,000 concurrent runs under ThreadSanitizer and 2,000 under AddressSanitizer and UndefinedBehaviorSanitizer with `--threads 2` against `Styx.Upstream.SpscQueue.spec`. On the lock-free queue in `cpp/testdata/concurrent/lockfree_spsc.hpp`, ThreadSanitizer catches a relaxed-atomic ordering bug (`STYX_RACE_RELAXED`). The Lean linearizability checker catches a ThreadSanitizer-clean premature-publish bug (`STYX_RACE_PUBLISH_EARLY`) and shrinks it to 2 operations.
 
 ### AI agent loop
 
@@ -80,28 +96,31 @@ docker run --rm styx:cli check Tally.spec \
 
 To check your own code, mount it with `-v "$PWD:/work:ro"` and pass `--spec-root /work/<dir>` and `--impl /work/<header>`. Keep `--work` on a writable path such as `/tmp/styx`.
 
-Check an in-tree spec, an out-of-tree spec, or a wrapper linked against prebuilt C code:
+Check an in-tree specification, a concurrent queue, an out-of-tree specification, or a wrapper linked against prebuilt C code:
 
 ```sh
-	./build/styx check Styx.Allocator.spec --impl cpp/allocator.hpp --type styx::allocator::Allocator --forbid-allocs
-	./build/styx check Tally.spec --spec-root examples/tally --impl examples/tally/tally.hpp --type example::Tally
-	./build/styx check Tally.spec --spec-root examples/tally --impl examples/tally/tally_linked.hpp --type example::LinkedTally --link ./build/libstyx_tally_c.a
+./build/styx check Styx.Allocator.spec --impl cpp/allocator.hpp --type styx::allocator::Allocator --forbid-allocs
+./build/styx check Styx.Upstream.SpscQueue.spec --impl cpp/upstream/spsc_queue_adapter.hpp --type styx::upstream::spsc_queue::Adapter -I build/upstream/include --threads 2
+./build/styx check Tally.spec --spec-root examples/tally --impl examples/tally/tally.hpp --type example::Tally
+./build/styx check Tally.spec --spec-root examples/tally --impl examples/tally/tally_linked.hpp --type example::LinkedTally --link ./build/libstyx_tally_c.a
 ```
 
 ## Repository layout
 
-- `Styx/` holds the core Lean 4 library (`Spec.lean`, `WireCodec.lean`, `Deriving.lean`, `Range.lean`, `Parser.lean`, `Audit.lean`, `Oracle.lean`, `Explain.lean`) and built-in specifications (`RingBuffer`, `OrderBook`, `Allocator`, `Inbox`, and `Upstream`).
+The repository has the following layout:
+
+- `Styx/` holds the core Lean 4 library (`Spec.lean`, `WireCodec.lean`, `Deriving.lean`, `Range.lean`, `Parser.lean`, `Audit.lean`, `Oracle.lean`, `Linearize.lean`, `Explain.lean`) and built-in specifications (`RingBuffer`, `OrderBook`, `Allocator`, `Inbox`, and `Upstream`).
 - `StyxCodegen/` holds the Lean 4 code generator (`Main.lean`) and C++ wire runtime (`runtime.hpp`).
 - `ffi/` holds the Lean runtime bridge (`styx_ffi_bridge.c`) and transactional handle table (`styx_oracle.c`).
-- `cpp/` holds the `styx` CLI (`styx_cli.cpp`), differential runner and shrinker (`styx_check.hpp`), and reference C++23 implementations.
+- `cpp/` holds the `styx` CLI (`styx_cli.cpp`), differential runner and shrinker (`styx_check.hpp`, `styx_concurrent.hpp`), and reference C++23 implementations.
 - `examples/tally/` holds a minimal out-of-tree specification, C++23 implementation, and C link example.
 - `examples/chunked/` holds a parser spec built on `Styx.Parser` and a C++23 chunked decoder.
 - `templates/` holds the files that `styx new` copies.
 - `SPEC.md` defines the wire format, type table, C ABI, and verification gates.
 - `VISION.md` states the target audience, 3-month goals, and roadmap.
 - `SECURITY.md` explains how to report a vulnerability.
-- `AGENTS.md` lists project constraints and completed milestones (`M0` through `M6`).
+- `AGENTS.md` lists project constraints and completed milestones (`M0` through `M7`).
 
 ## Scope
 
-`styx` checks single-threaded correctness, white-box representation invariants, and hot-path heap allocations. It does not check lock-free data races, weak memory ordering, or runtime latency.
+`styx` checks sequential correctness, concurrent linearizability, ThreadSanitizer data races, white-box representation invariants, and hot-path heap allocations. ThreadSanitizer catches missing acquire and release synchronization around non-atomic memory. Exhaustive weak-memory model checking for pure-atomic code and runtime latency guarantees are out of scope.

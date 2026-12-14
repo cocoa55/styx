@@ -1,12 +1,14 @@
 module
 
 public import Styx.Spec
+public import Styx.Linearize
 
 @[expose] public section
 
 namespace Styx.Oracle
 
 open WireCodec
+open Styx.Linearize
 
 inductive InitResult (σ : Type) where
   | decodeError
@@ -14,17 +16,18 @@ inductive InitResult (σ : Type) where
   | ok (state : σ)
 
 class OracleSpec (Spec : Type) where
-  State   : Type
-  init    : Spec → ByteArray → InitResult State
-  step    : Spec → State → ByteArray → Option (State × ByteArray)
-  observe : Spec → State → ByteArray
-  input   : Spec → ByteArray → Option ByteArray
+  State     : Type
+  init      : Spec → ByteArray → InitResult State
+  step      : Spec → State → ByteArray → Option (State × ByteArray)
+  observe   : Spec → State → ByteArray
+  input     : Spec → ByteArray → Option ByteArray
+  linearize : Spec → ByteArray → UInt64 → Option ByteArray
 
 section Instances
 
 variable {Config State Op Response Observable InitErr : Type}
   [WireCodec Config] [WireCodec Op] [WireCodec Response] [WireCodec Observable] [WireCodec InitErr]
-  [SpecInput? Op]
+  [SpecInput? Op] [StateEq? State] [StateHash? State]
 
 def opInput (Op : Type) [WireCodec Op] [SpecInput? Op] (op : ByteArray) : Option ByteArray :=
   match decodeBytes (α := Op) op with
@@ -48,6 +51,7 @@ instance : OracleSpec (StateMachineSpec Config State Op Response Observable Init
       some (s', encodeBytes r)
   observe spec s := encodeBytes (spec.observe s)
   input _ op := opInput Op op
+  linearize spec hist maxSteps := checkHistoryBytes spec hist maxSteps
 
 instance : OracleSpec (RelationalSpec Config State Op Response Observable InitErr) where
   State := State
@@ -72,6 +76,7 @@ instance : OracleSpec (RelationalSpec Config State Op Response Observable InitEr
           | none    => some (s,  ByteArray.mk #[0])
   observe spec s := encodeBytes (spec.observe s)
   input _ op := opInput Op op
+  linearize spec hist maxSteps := checkHistoryRelationalBytes spec hist maxSteps
 
 end Instances
 
@@ -89,5 +94,9 @@ def step {Spec : Type} [OracleSpec Spec] (spec : Spec) (s : OracleSpec.State Spe
 def observe {Spec : Type} [OracleSpec Spec] (spec : Spec) (s : OracleSpec.State Spec) :
     ByteArray :=
   OracleSpec.observe spec s
+
+def linearize {Spec : Type} [OracleSpec Spec] (spec : Spec) (hist : ByteArray)
+    (maxSteps : UInt64) : Option ByteArray :=
+  OracleSpec.linearize spec hist maxSteps
 
 end Styx.Oracle

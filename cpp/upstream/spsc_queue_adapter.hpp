@@ -34,7 +34,7 @@ struct Fault : std::runtime_error {
   Fault() : std::runtime_error("injected") {}
 };
 
-inline bool g_throw_on_assign = false;
+inline thread_local bool g_throw_on_assign = false;
 
 class Item {
  public:
@@ -69,6 +69,12 @@ class Item {
 class Adapter {
  public:
   using Queue = rigtorp::SPSCQueue<Item>;
+
+  [[nodiscard]] static bool allows_op(std::size_t tid, std::size_t num_threads, const spec::Op& op) noexcept {
+    if (num_threads < 2) return false;
+    const bool is_producer = std::holds_alternative<OpTryPush>(op) || std::holds_alternative<OpTryPushThrow>(op);
+    return is_producer ? tid == 0 : tid == 1;
+  }
 
   [[nodiscard]] static std::expected<Adapter, spec::InitError> create(const spec::Config& config) {
     return Adapter(std::make_unique<Queue>(static_cast<std::size_t>(config.capacity)));

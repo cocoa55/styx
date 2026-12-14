@@ -37,7 +37,7 @@ structure Observable where
 structure State where
   capacity : Nat
   items    : List Int64
-  deriving Repr, BEq
+  deriving Repr, BEq, Hashable
 
 def init (c : Config) : Except Unit State :=
   .ok { capacity := max c.capacity.toNat 1, items := [] }

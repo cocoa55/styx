@@ -17,6 +17,7 @@ extern lean_object *STYX_LEAN(_init)(lean_object *cfg);
 extern lean_object *STYX_LEAN(_step)(lean_object *state, lean_object *op);
 extern lean_object *STYX_LEAN(_observe)(lean_object *state);
 extern lean_object *STYX_LEAN(_input)(lean_object *op);
+extern lean_object *STYX_LEAN(_linearize)(lean_object *hist, uint64_t max_steps);
 extern void styx_bridge_require_init(void);
 
 typedef struct {
@@ -167,6 +168,21 @@ styx_status styx_oracle_input(const uint8_t *op, size_t len, uint8_t *out, size_
   if (!lean_is_scalar(res)) status = copy_out(lean_ctor_get(res, 0), out, out_len);
   pthread_mutex_unlock(&g_lock);
   lean_dec(res);
+  return status;
+}
+
+styx_status styx_oracle_linearize(const uint8_t *hist, size_t len, uint64_t max_steps, uint8_t *out,
+                                  size_t *out_len) {
+  styx_bridge_require_init();
+  if (out_len == NULL || (out == NULL && *out_len != 0U) || (hist == NULL && len != 0U)) {
+    return STYX_ERR_INTERNAL;
+  }
+  pthread_mutex_lock(&g_lock);
+  lean_object *res = STYX_LEAN(_linearize)(to_byte_array(hist, len), max_steps);
+  styx_status status = STYX_ERR_DECODE;
+  if (!lean_is_scalar(res)) status = copy_out(lean_ctor_get(res, 0), out, out_len);
+  lean_dec(res);
+  pthread_mutex_unlock(&g_lock);
   return status;
 }
 
