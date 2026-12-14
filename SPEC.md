@@ -64,6 +64,8 @@ void    styx_oracle_free(uint64_t h);
 - **Shrinker (in-process for exits 1/4/5, `--replay-trace` for exits 77/78/79):** (1) truncate at `divergence_step` → (2) binary-search `Config` → (3) `ddmin` over `ops` → (4) shrink `Op` payloads.
 - The minimal trace is printed op by op, spec vs implementation, by `styx-codegen --explain <spec> <trace> [impl-transcript]` (needs `Repr` on the spec's wire types).
 
+- **Parser specs:** `Styx/Stream.lean` gives `Verdict` (`strict`, `lenient` for RFC MAY/SHOULD choices, `invalid`) and `StreamRules Item Out`. `StreamRules.accepts` checks a parser's outputs for a stream of items. Strict items must match `exact`. Lenient items may be rejected, or accepted if `loose` holds. The parser must stop at or before the first invalid item, and must produce nothing after an item that `closes` the stream. With `mayRejectValid := false`, rejecting a strict item is also a failure.
+- `--explain` prints byte lists of 3 or more values that contain a letter and only text bytes as escaped strings (`\"GET /a\\r\\n\"`).
 - **Spec-built input:** for a parser or codec, declare `instance : SpecInput Op := ⟨fun op => ...⟩` in the spec to build the raw input bytes from the structured op. The adapter calls `styx::<snake>::spec_input(op)` (declared in the contract, defined in the driver) to get those bytes, so it never rebuilds them, and the explanation prints them as an `input` line under each op. If the spec has no instance, the call exits 2.
 
 ## 6. Registering a Spec
