@@ -11,7 +11,43 @@ open WireCodec
 variable {Config State Op Response Observable InitErr : Type}
   [WireCodec Config] [WireCodec Op] [WireCodec Response] [WireCodec Observable] [WireCodec InitErr]
 
-def fmt {α : Type} [Repr α] (x : α) : String := (repr x).pretty 100000
+def escapeByte (b : UInt8) : String :=
+  if b == 92 then "\\\\"
+  else if b == 34 then "\\\""
+  else if b == 13 then "\\r"
+  else if b == 10 then "\\n"
+  else if b == 9 then "\\t"
+  else if 32 ≤ b ∧ b < 127 then (Char.ofNat b.toNat).toString
+  else
+    let h := Nat.toDigits 16 b.toNat
+    "\\x" ++ String.ofList (if h.length < 2 then '0' :: h else h)
+
+def parseNums : List Char → Nat → List Nat → Bool → Option (List Nat × List Char)
+  | ']' :: rest, cur, acc, true => some (acc ++ [cur], rest)
+  | ',' :: ' ' :: rest, cur, acc, true => parseNums rest 0 (acc ++ [cur]) false
+  | c :: rest, cur, acc, _ =>
+    if c.isDigit && cur < 1000 then parseNums rest (cur * 10 + (c.toNat - 48)) acc true else none
+  | [], _, _, _ => none
+
+def textLike (ns : List Nat) : Bool :=
+  ns.length ≥ 3 && ns.all (· < 256) && ns.any (fun n => (65 ≤ n && n ≤ 90) || (97 ≤ n && n ≤ 122)) &&
+    ns.all fun n => (32 ≤ n && n < 127) || n == 9 || n == 10 || n == 13 || n ≥ 128 || n == 0
+
+def bytesText (ns : List Nat) : String :=
+  "\"" ++ String.join (ns.map fun n => escapeByte n.toUInt8) ++ "\""
+
+def prettyChars : Nat → List Char → String → String
+  | 0, cs, acc => acc ++ String.ofList cs
+  | _, [], acc => acc
+  | f + 1, '[' :: rest, acc =>
+    match parseNums rest 0 [] false with
+    | some (ns, r) => if textLike ns then prettyChars f r (acc ++ bytesText ns) else prettyChars f rest (acc.push '[')
+    | none => prettyChars f rest (acc.push '[')
+  | f + 1, c :: rest, acc => prettyChars f rest (acc.push c)
+
+def prettyBytes (s : String) : String := prettyChars s.length s.toList ""
+
+def fmt {α : Type} [Repr α] (x : α) : String := prettyBytes ((repr x).pretty 100000)
 
 def decodeOps : Nat → List UInt8 → Except String (List Op)
   | _, [] => .ok []
@@ -59,17 +95,6 @@ def decodeImpl (n : Nat) : List UInt8 → Option (Outcome Response Observable In
   | _ => none
 
 variable [Repr Config] [Repr Op] [Repr Response] [Repr Observable] [Repr InitErr] [SpecInput? Op]
-
-def escapeByte (b : UInt8) : String :=
-  if b == 92 then "\\\\"
-  else if b == 34 then "\\\""
-  else if b == 13 then "\\r"
-  else if b == 10 then "\\n"
-  else if b == 9 then "\\t"
-  else if 32 ≤ b ∧ b < 127 then (Char.ofNat b.toNat).toString
-  else
-    let h := Nat.toDigits 16 b.toNat
-    "\\x" ++ String.ofList (if h.length < 2 then '0' :: h else h)
 
 def inputLine (op : Op) : String :=
   match SpecInput?.input? op with
