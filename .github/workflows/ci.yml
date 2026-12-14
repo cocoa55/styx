@@ -13,6 +13,10 @@ concurrency:
 
 jobs:
   check:
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [runtime, asan]
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
@@ -24,9 +28,35 @@ jobs:
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc
         with:
           context: .
-          load: true
+          target: ${{ matrix.target }}
+          load: ${{ matrix.target == 'runtime' }}
           tags: styx:ci
-          cache-from: type=gha,scope=styx
-          cache-to: ${{ github.event_name == 'push' && 'type=gha,scope=styx,mode=max' || '' }}
+          cache-from: type=gha,scope=styx-${{ matrix.target }}
+          cache-to: ${{ github.event_name == 'push' && format('type=gha,scope=styx-{0},mode=max', matrix.target) || '' }}
       - name: Run runtime image (unprivileged, read-only)
+        if: matrix.target == 'runtime'
         run: docker run --rm --read-only --cap-drop=ALL --security-opt no-new-privileges styx:ci
+      - name: Build CLI image
+        if: matrix.target == 'runtime'
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc
+        with:
+          context: .
+          target: cli
+          load: true
+          tags: styx:cli
+      - name: Check the example spec with the CLI image
+        if: matrix.target == 'runtime'
+        run: |
+          docker run --rm --cap-drop=ALL --security-opt no-new-privileges styx:cli \
+            check Tally.spec --spec-root /home/styx/src/examples/tally \
+            --impl /home/styx/src/examples/tally/tally.hpp --type example::Tally --runs 500 --fuzz-runs 5000 --work /tmp/styx
+
+  workflows:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Lint workflows
+        run: pipx run zizmor==1.33.1 --offline --persona=regular --min-severity=low .github/workflows
