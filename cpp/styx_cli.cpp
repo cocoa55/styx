@@ -533,16 +533,14 @@ int run_diff(const Options& o, const fs::path& gen, const std::string& snake, co
     const fs::path trace = work / "shared.trace";
     static_cast<void>(
         run({da->string(), "--max-ops", o.max_ops, "--diff-dump", o.seed, std::to_string(first_shared), trace.string()}));
-    static_cast<void>(run({da->string(), "--shrink", trace.string()}));
-    const fs::path shown = fs::exists(trace.string() + ".min") ? fs::path(trace.string() + ".min") : trace;
     const fs::path transcript = work / "shared.impl";
     std::error_code sec;
     fs::remove(transcript, sec);
-    static_cast<void>(run({da->string(), "--replay-trace", shown.string(), "--impl-transcript", transcript.string()}));
+    static_cast<void>(run({da->string(), "--replay-trace", trace.string(), "--impl-transcript", transcript.string()}));
     std::printf("styx: %llu traces where %s and %s agree with each other but not with the spec; check the spec first\n",
                 static_cast<unsigned long long>(shared), impl_a.filename().c_str(), impl_b.filename().c_str());
     std::fflush(stdout);
-    static_cast<void>(run({STYX_LAKE, "exe", "styx-codegen", "--explain", o.spec, shown.string(), transcript.string()},
+    static_cast<void>(run({STYX_LAKE, "exe", "styx-codegen", "--explain", o.spec, trace.string(), transcript.string()},
                           lake_dir.string()));
     std::fflush(stdout);
   }
