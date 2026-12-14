@@ -869,6 +869,48 @@ int write_transcript(const std::string& trace_path, const std::string& out_path)
 }
 
 template <class H, class Impl>
+std::uint64_t diff_hash(const Trace<H>& trace) {
+  std::uint64_t h = 1469598103934665603ULL;
+  const ImplRun r = run_impl_checked<H, Impl>(trace, [&](const Bytes& seg) {
+    for (const std::uint8_t b : seg) {
+      h ^= b;
+      h *= 1099511628211ULL;
+    }
+    h ^= 0xffULL;
+    h *= 1099511628211ULL;
+  });
+  h ^= static_cast<std::uint64_t>(static_cast<unsigned>(r.fault)) * 2654435761ULL;
+  return h;
+}
+
+template <class H, class Impl>
+int diff_record(std::uint64_t seed, std::uint64_t runs, std::uint64_t max_ops, const std::string& out) {
+  install_alloc_hook_once();
+  SplitMix64 rng(seed);
+  std::FILE* f = std::fopen(out.c_str(), "wb");
+  if (f == nullptr) return kUsage;
+  for (std::uint64_t i = 0; i < runs; ++i) {
+    const Trace<H> trace = arbitrary_trace<H>(rng, static_cast<std::size_t>(max_ops));
+    const std::uint64_t h = diff_hash<H, Impl>(trace);
+    std::uint8_t buf[8];
+    for (int b = 0; b < 8; ++b) buf[b] = static_cast<std::uint8_t>(h >> (b * 8));
+    std::fwrite(buf, 1, 8, f);
+    std::fflush(f);
+  }
+  std::fclose(f);
+  return kPass;
+}
+
+template <class H>
+int diff_dump(std::uint64_t seed, std::uint64_t index, std::uint64_t max_ops, const std::string& out) {
+  SplitMix64 rng(seed);
+  Trace<H> trace;
+  for (std::uint64_t i = 0; i <= index; ++i) trace = arbitrary_trace<H>(rng, static_cast<std::size_t>(max_ops));
+  write_file(out, encode_trace(trace));
+  return kPass;
+}
+
+template <class H, class Impl>
 int main(int argc, char** argv) {
   std::vector<std::string_view> args(argv + 1, argv + argc);
   std::uint64_t seed = 0;
@@ -877,9 +919,24 @@ int main(int argc, char** argv) {
   std::optional<std::string> replay_path;
   std::optional<std::string> shrink_path;
   std::optional<std::string> transcript_path;
+  int diff_mode = 0;
+  std::uint64_t diff_p0 = 0;
+  std::uint64_t diff_p1 = 0;
+  std::string diff_file;
   for (std::size_t i = 0; i < args.size(); ++i) {
     const std::string_view a = args[i];
     const bool has_value = i + 1 < args.size();
+    if ((a == "--diff-record" || a == "--diff-dump") && i + 3 < args.size()) {
+      diff_mode = a == "--diff-record" ? 1 : 2;
+      const auto p0 = parse_u64(args[i + 1]);
+      const auto p1 = parse_u64(args[i + 2]);
+      diff_file = std::string(args[i + 3]);
+      if (!p0 || !p1) return kUsage;
+      diff_p0 = *p0;
+      diff_p1 = *p1;
+      i += 3;
+      continue;
+    }
     if (a == "--replay-trace" && has_value) {
       replay_path = std::string(args[++i]);
     } else if (a == "--impl-transcript" && has_value) {
@@ -902,6 +959,8 @@ int main(int argc, char** argv) {
   __sanitizer_set_death_callback(on_sanitizer_death);
 #endif
   install_crash_handlers();
+  if (diff_mode == 1) return diff_record<H, Impl>(diff_p0, diff_p1, max_ops, diff_file);
+  if (diff_mode == 2) return diff_dump<H>(diff_p0, diff_p1, max_ops, diff_file);
   if (replay_path) g_artifact.clear();
   if (replay_path && transcript_path) return write_transcript<H, Impl>(*replay_path, *transcript_path);
   if (replay_path) return replay<H, Impl>(*replay_path);
