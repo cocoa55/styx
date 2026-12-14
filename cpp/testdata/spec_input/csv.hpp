@@ -23,6 +23,9 @@ namespace styx_test {
 #ifdef CSV_DROP_LAST_MUTANT
   if (field >= 100U) return total;
 #endif
+#ifdef CSV_SEVEN_MUTANT
+  if (field == 7U) return total;
+#endif
   return total + field;
 }
 

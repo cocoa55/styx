@@ -15,6 +15,7 @@
 
 #include <algorithm>
 #include <charconv>
+#include <filesystem>
 #include <csignal>
 #include <cstddef>
 #include <cstdint>
@@ -622,6 +623,23 @@ inline std::string hex(const Bytes& bytes) {
   return 128 + WTERMSIG(status);
 }
 
+inline std::vector<Bytes> g_known_ops;
+
+template <class H>
+void load_known_failures() {
+  const char* dir = std::getenv("STYX_KNOWN");
+  if (dir == nullptr) return;
+  std::error_code ec;
+  for (const auto& entry : std::filesystem::directory_iterator(dir, ec)) {
+    const std::string name = entry.path().filename().string();
+    if (!name.ends_with(".trace.min")) continue;
+    const auto bytes = read_file(entry.path().string());
+    if (!bytes) continue;
+    const auto trace = decode_trace<H>(*bytes);
+    if (trace) g_known_ops.push_back(*bytes);
+  }
+}
+
 template <class H, class Impl>
 class Shrinker {
  public:
@@ -893,11 +911,23 @@ int main(int argc, char** argv) {
     return shrink_and_report<H, Impl>(*bytes, *shrink_path + ".min");
   }
   install_alloc_hook_once();
+  load_known_failures<H>();
   SplitMix64 rng(seed);
+  std::uint64_t known = 0;
   for (std::uint64_t run = 0; run < runs; ++run) {
     const Trace<H> trace = arbitrary_trace<H>(rng, static_cast<std::size_t>(max_ops));
     const Verdict v = judge<H, Impl>(trace);
     if (v.code == kPass) continue;
+    if (!g_known_ops.empty() && is_in_process_shrinkable(v.code)) {
+      const Bytes original = encode_trace(trace);
+      Shrinker<H, Impl> quick(trace, v.code, g_artifact + ".candidate");
+      const Bytes canonical = encode_trace(quick.run(v.step));
+      g_current = original;
+      if (std::find(g_known_ops.begin(), g_known_ops.end(), canonical) != g_known_ops.end()) {
+        ++known;
+        continue;
+      }
+    }
     write_file(g_artifact, g_current);
     std::printf("styx check: %s at run %llu, step %zu (seed %llu); trace written to %s\n", verdict_name(v.code),
                 static_cast<unsigned long long>(run), v.step, static_cast<unsigned long long>(seed),
@@ -907,6 +937,7 @@ int main(int argc, char** argv) {
   }
   std::printf("styx check: %llu traces, %s matches the Lean oracle\n", static_cast<unsigned long long>(runs),
               std::string(H::name).c_str());
+  if (known > 0) std::printf("styx check: %llu traces hit known failures\n", static_cast<unsigned long long>(known));
   return kPass;
 }
 

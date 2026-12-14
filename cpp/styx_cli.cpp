@@ -5,10 +5,12 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <iterator>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -33,6 +35,7 @@ struct Options {
   std::string seed = "0";
   std::string max_ops = "64";
   bool forbid_allocs = false;
+  std::size_t keep_going = 1;
   std::optional<std::string> work;
   std::optional<std::string> spec_root;
   std::vector<std::string> defines;
@@ -92,6 +95,11 @@ int run(const std::vector<std::string>& argv, const std::optional<std::string>& 
   if (waitpid(pid, &status, 0) != pid) return 127;
   if (WIFEXITED(status)) return WEXITSTATUS(status);
   return 128 + WTERMSIG(status);
+}
+
+std::string read_text(const fs::path& path) {
+  std::ifstream in(path, std::ios::binary);
+  return {std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>()};
 }
 
 std::optional<std::string> frame_name(std::string_view line) {
@@ -494,14 +502,48 @@ int check(const Options& o) {
                 "for the native stack); the implementation was not at fault\n");
     std::printf("styx: replay with %s --replay-trace %s\n", driver.c_str(), minimal.c_str());
   } else if (rc != 0 && fs::exists(minimal)) {
-    const fs::path transcript = artifact.string() + ".impl";
-    fs::remove(transcript, ec);
-    static_cast<void>(run({driver.string(), "--replay-trace", minimal.string(), "--impl-transcript", transcript.string()}));
-    std::printf("styx: minimal counterexample (spec vs implementation)\n");
-    std::fflush(stdout);
-    static_cast<void>(run({STYX_LAKE, "exe", "styx-codegen", "--explain", o.spec, minimal.string(), transcript.string()},
-                          lake_dir.string()));
-    std::printf("styx: replay with %s --replay-trace %s\n", driver.c_str(), minimal.c_str());
+    const auto explain = [&](const fs::path& min) {
+      const fs::path transcript = min.string() + ".impl";
+      fs::remove(transcript, ec);
+      static_cast<void>(run({driver.string(), "--replay-trace", min.string(), "--impl-transcript", transcript.string()}));
+      std::printf("styx: minimal counterexample (spec vs implementation)\n");
+      std::fflush(stdout);
+      static_cast<void>(run({STYX_LAKE, "exe", "styx-codegen", "--explain", o.spec, min.string(), transcript.string()},
+                            lake_dir.string()));
+      std::printf("styx: replay with %s --replay-trace %s\n", driver.c_str(), min.c_str());
+      std::fflush(stdout);
+    };
+    explain(minimal);
+    if (o.keep_going > 1 && o.backend != "libfuzzer") {
+      const fs::path dir = work / "distinct";
+      fs::remove_all(dir, ec);
+      fs::create_directories(dir);
+      fs::copy_file(minimal, dir / "1.trace.min");
+      std::vector<std::string> seen{read_text(minimal)};
+      const std::uint64_t base = std::stoull(o.seed);
+      for (std::size_t attempt = 1; attempt <= o.keep_going * 4 && seen.size() < o.keep_going; ++attempt) {
+        const fs::path art = dir / "attempt.trace";
+        const fs::path art_min = art.string() + ".min";
+        fs::remove(art, ec);
+        fs::remove(art_min, ec);
+        const int arc = run({driver.string(), "--seed", std::to_string(base + attempt * 1000003U), "--runs", o.runs,
+                             "--max-ops", o.max_ops, "--artifact", art.string()},
+                            std::nullopt, {"STYX_KNOWN=" + dir.string()});
+        if (arc == 0) break;
+        if ((arc == 77 || arc == 78 || arc == 79 || arc == 80) && fs::exists(art)) {
+          static_cast<void>(run({driver.string(), "--shrink", art.string()}));
+        }
+        if (!fs::exists(art_min)) continue;
+        const std::string bytes = read_text(art_min);
+        if (std::find(seen.begin(), seen.end(), bytes) != seen.end()) continue;
+        seen.push_back(bytes);
+        const fs::path kept = dir / (std::to_string(seen.size()) + ".trace.min");
+        fs::copy_file(art_min, kept, fs::copy_options::overwrite_existing);
+        std::printf("styx: distinct failure %zu\n", seen.size());
+        explain(kept);
+      }
+      std::printf("styx: %zu distinct minimal failure(s) in %s\n", seen.size(), dir.c_str());
+    }
   }
   return rc;
 }
@@ -509,7 +551,7 @@ int check(const Options& o) {
 int usage() {
   std::fprintf(stderr,
                "usage: styx check <Spec.decl> --impl <header> --type <C++ type> [--backend hybrid|prng|libfuzzer]\n"
-               "                  [--runs N] [--fuzz-runs N] [--seed N] [--max-ops N] [--forbid-allocs]\n"
+               "                  [--runs N] [--fuzz-runs N] [--seed N] [--max-ops N] [--keep-going N] [--forbid-allocs]\n"
                "                  [--work DIR] [--spec-root DIR] [-D NAME[=VALUE]]... [-I DIR]...\n"
                "                  [--link FILE|FLAG]...\n");
   return kUsage;
@@ -544,6 +586,9 @@ int main(int argc, char** argv) try {
       o.seed = v;
     } else if (a == "--max-ops") {
       o.max_ops = v;
+    } else if (a == "--keep-going") {
+      if (v.empty() || v.find_first_not_of("0123456789") != std::string::npos) return usage();
+      o.keep_going = std::max<std::size_t>(1, std::stoull(v));
     } else if (a == "--work") {
       o.work = v;
     } else if (a == "--spec-root") {
