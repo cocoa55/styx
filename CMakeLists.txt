@@ -241,6 +241,16 @@ add_test(NAME m3_spec_input_explains_mutant COMMAND styx check Csv.spec --spec-r
          --backend prng --runs 2000 --work ${CMAKE_BINARY_DIR}/m3/spec_input_mutant)
 set_tests_properties(m3_spec_input_explains_mutant PROPERTIES
   PASS_REGULAR_EXPRESSION "shrunk to 1 op\\(s\\).*op 1  \\{ xs := \\[[0-9]+\\] \\}\n      input \"[0-9]+\"\n      spec  [0-9]+.*<-- diverges")
+add_test(NAME m1_codegen_recursion_is_summarized COMMAND styx check Recur.spec
+         --spec-root ${PROJECT_SOURCE_DIR}/cpp/testdata/spec_recursion --impl ${PROJECT_SOURCE_DIR}/cpp/testdata/spec_recursion/recur.hpp
+         --type styx_test::Recur --backend prng --runs 50 --work ${CMAKE_BINARY_DIR}/m1/recur)
+set_tests_properties(m1_codegen_recursion_is_summarized PROPERTIES
+  PASS_REGULAR_EXPRESSION "#1-#[0-9]+ Recur.count \\([0-9]+ frames\\).*innermost function: Recur.count")
+add_test(NAME m3_module_init_crash_is_reported COMMAND styx check Hoist.spec
+         --spec-root ${PROJECT_SOURCE_DIR}/cpp/testdata/spec_recursion --impl ${PROJECT_SOURCE_DIR}/cpp/testdata/spec_recursion/hoist.hpp
+         --type styx_test::Hoist --backend prng --runs 50 --work ${CMAKE_BINARY_DIR}/m3/hoist)
+set_tests_properties(m3_module_init_crash_is_reported PROPERTIES
+  PASS_REGULAR_EXPRESSION "crashed while loading the spec module.*exit 80, 0 ops")
 add_test(NAME m3_check_libfuzzer COMMAND styx ${STYX_CHECK_RB} --backend libfuzzer --runs 20000
          --work ${CMAKE_BINARY_DIR}/m3/fuzz)
 add_test(NAME m3_check_libfuzzer_mutant_shrinks COMMAND styx ${STYX_CHECK_RB} -D STYX_M2_MUTANT

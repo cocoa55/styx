@@ -41,7 +41,7 @@ struct Options {
 };
 
 int run(const std::vector<std::string>& argv, const std::optional<std::string>& cwd = std::nullopt,
-        const std::vector<std::string>& extra_env = {}) {
+        const std::vector<std::string>& extra_env = {}, const std::optional<std::string>& stderr_path = std::nullopt) {
   std::vector<std::string> owned = argv;
   std::vector<char*> args;
   args.reserve(owned.size() + 1);
@@ -78,6 +78,9 @@ int run(const std::vector<std::string>& argv, const std::optional<std::string>& 
 #pragma clang diagnostic pop
 #endif
   }
+  if (stderr_path) {
+    posix_spawn_file_actions_addopen(&actions, STDERR_FILENO, stderr_path->c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
+  }
   pid_t pid = 0;
   const int rc = posix_spawnp(&pid, args[0], &actions, nullptr, args.data(), env.data());
   posix_spawn_file_actions_destroy(&actions);
@@ -89,6 +92,79 @@ int run(const std::vector<std::string>& argv, const std::optional<std::string>& 
   if (waitpid(pid, &status, 0) != pid) return 127;
   if (WIFEXITED(status)) return WEXITSTATUS(status);
   return 128 + WTERMSIG(status);
+}
+
+std::optional<std::string> frame_name(std::string_view line) {
+  if (line.size() < 3 || line[0] != '#' || std::isdigit(static_cast<unsigned char>(line[1])) == 0) return std::nullopt;
+  const auto space = line.find(' ');
+  if (space == std::string_view::npos) return std::nullopt;
+  return std::string(line.substr(space + 1));
+}
+
+void print_codegen_log(const fs::path& log) {
+  std::ifstream in(log);
+  constexpr std::size_t kMaxFrameGroups = 12;
+  std::string line;
+  std::string run_name;
+  std::size_t run_first = 0;
+  std::size_t run_count = 0;
+  std::size_t frames = 0;
+  std::size_t groups = 0;
+  std::string innermost;
+  bool deep = false;
+  const auto flush = [&] {
+    if (run_count == 0) return;
+    if (groups < kMaxFrameGroups) {
+      if (run_count == 1) {
+        std::fprintf(stderr, "#%zu %s\n", run_first, run_name.c_str());
+      } else {
+        std::fprintf(stderr, "#%zu-#%zu %s (%zu frames)\n", run_first, run_first + run_count - 1, run_name.c_str(),
+                     run_count);
+      }
+    }
+    ++groups;
+    run_count = 0;
+  };
+  while (std::getline(in, line)) {
+    if (line.find("deep recursion was detected") != std::string::npos ||
+        line.find("Stack overflow detected") != std::string::npos) {
+      deep = true;
+    }
+    if (const auto name = frame_name(line)) {
+      ++frames;
+      if (innermost.empty()) innermost = *name;
+      if (run_count != 0 && *name == run_name) {
+        ++run_count;
+        continue;
+      }
+      flush();
+      run_name = *name;
+      run_first = frames;
+      run_count = 1;
+      continue;
+    }
+    flush();
+    std::fprintf(stderr, "%s\n", line.c_str());
+  }
+  flush();
+  if (groups > kMaxFrameGroups) {
+    std::fprintf(stderr, "... %zu more frame groups (full log: %s)\n", groups - kMaxFrameGroups, log.c_str());
+  }
+  if (deep) {
+    std::fprintf(stderr,
+                 "styx: the spec recursed too deeply while styx-codegen evaluated it on sample inputs%s%s%s. "
+                 "Make that function tail-recursive or structurally smaller, or narrow its input with cpp_range.\n",
+                 innermost.empty() ? "" : " (innermost function: ", innermost.c_str(), innermost.empty() ? "" : ")");
+  }
+}
+
+int run_codegen(const std::vector<std::string>& argv, const std::string& cwd, const fs::path& gen) {
+  std::error_code ec;
+  fs::create_directories(gen, ec);
+  const fs::path log = gen / "codegen.log";
+  const int rc = run(argv, cwd, {}, log.string());
+  print_codegen_log(log);
+  return rc;
 }
 
 std::string snake_name(const std::string& spec) {
@@ -219,7 +295,7 @@ int build_external(const Options& o, const fs::path& spec_root, const std::strin
   const auto harness_time = fs::last_write_time(gen_harness, ec);
   const bool harness_fresh = !ec && harness_time > ir_newest;
   if (!contract_fresh || !harness_fresh) {
-    rc = run({STYX_LAKE, "exe", "styx-codegen", o.spec, gen.string()}, lake_dir.string());
+    rc = run_codegen({STYX_LAKE, "exe", "styx-codegen", o.spec, gen.string()}, lake_dir.string(), gen);
     if (rc != 0) return rc;
   }
   std::vector<std::string> inputs{std::string(STYX_SOURCE_DIR) + "/ffi/styx_ffi_bridge.c",
@@ -305,7 +381,7 @@ int check(const Options& o) {
   int rc = 0;
   if (!o.spec_root || !fs::exists(styx_codegen_bin)) rc = run({STYX_LAKE, "build"}, STYX_SOURCE_DIR);
   if (rc == 0 && o.spec_root) rc = build_external(o, *o.spec_root, snake, lake_dir, gen, oracle);
-  if (rc == 0 && !o.spec_root) rc = run({STYX_LAKE, "exe", "styx-codegen", o.spec, gen.string()}, STYX_SOURCE_DIR);
+  if (rc == 0 && !o.spec_root) rc = run_codegen({STYX_LAKE, "exe", "styx-codegen", o.spec, gen.string()}, STYX_SOURCE_DIR, gen);
   if (!gate(1, "spec proof + audit", rc)) return kGateFailed;
 
   const fs::path contract_tu = work / "contract_check.cpp";
