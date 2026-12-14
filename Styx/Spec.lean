@@ -28,6 +28,16 @@ structure RelationalSpec (Config State Op Response Observable InitErr : Type)
   inv_check : ∀ s op resp s', Invariant s → check s op resp = some s' → Invariant s'
   init_ok   : ∃ c s, init c = .ok s
 
+class SpecInput (Op : Type) where
+  input : Op → List UInt8
+
+class SpecInput? (Op : Type) where
+  input? : Op → Option (List UInt8)
+
+instance (priority := low) {Op : Type} : SpecInput? Op := ⟨fun _ => none⟩
+
+instance {Op : Type} [SpecInput Op] : SpecInput? Op := ⟨fun o => some (SpecInput.input o)⟩
+
 namespace StateMachineSpec
 
 variable {Config State Op Response Observable InitErr : Type}

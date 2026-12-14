@@ -345,7 +345,6 @@ class OracleHandle {
     return call(out, [&](std::uint8_t* buf, std::size_t* len) { return styx_oracle_observe(handle_, buf, len); });
   }
 
- private:
   template <class F>
   static std::int32_t call(Bytes& out, F f) {
     Bytes buf(64);
@@ -365,9 +364,27 @@ class OracleHandle {
     }
   }
 
+
+ private:
   std::uint64_t handle_ = 0;
   bool live_ = false;
 };
+
+[[nodiscard]] inline Bytes spec_input(const Bytes& op) {
+  oracle_runtime_init();
+  const int depth = g_alloc_guard_depth;
+  g_alloc_guard_depth = 0;
+  Bytes out;
+  const std::int32_t status = OracleHandle::call(out, [&](std::uint8_t* buf, std::size_t* len) {
+    return styx_oracle_input(op.data(), op.size(), buf, len);
+  });
+  g_alloc_guard_depth = depth;
+  if (status != STYX_OK) {
+    std::fputs("styx: the adapter called spec_input(), but the spec has no SpecInput instance for its Op type\n", stderr);
+    std::_Exit(kOracleError);
+  }
+  return out;
+}
 
 template <class H>
 [[nodiscard]] std::optional<Segments> run_oracle(const Trace<H>& trace) {

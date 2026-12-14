@@ -18,6 +18,7 @@ macro_rules (kind := styxOracle)
     let decl (s : String) : Ident := mkIdent (name.getId ++ Name.mkSimple s)
     `(@[export $(sym "init")] def $(decl "init") (cfg : ByteArray) := Styx.Oracle.init $spec cfg
       @[export $(sym "step")] def $(decl "step") (s : _) (op : ByteArray) := Styx.Oracle.step $spec s op
-      @[export $(sym "observe")] def $(decl "observe") (s : _) := Styx.Oracle.observe $spec s)
+      @[export $(sym "observe")] def $(decl "observe") (s : _) := Styx.Oracle.observe $spec s
+      @[export $(sym "input")] def $(decl "input") (op : ByteArray) := Styx.Oracle.input $spec op)
 
 end Styx.OracleCmd

@@ -232,6 +232,15 @@ add_test(NAME m3_impl_segv_keeps_trace COMMAND styx check Deep.spec --spec-root 
          --backend prng --runs 300 --max-ops 30 --work ${CMAKE_BINARY_DIR}/m3/impl_segv)
 set_tests_properties(m3_impl_segv_keeps_trace PROPERTIES
   PASS_REGULAR_EXPRESSION "SUMMARY: AddressSanitizer: SEGV.*styx shrink: exit 7[78], [0-9]+ ops -> shrunk to 4 op\\(s\\)")
+add_test(NAME m3_spec_input_feeds_adapter COMMAND styx check Csv.spec --spec-root ${PROJECT_SOURCE_DIR}/cpp/testdata/spec_input
+         --impl ${PROJECT_SOURCE_DIR}/cpp/testdata/spec_input/csv.hpp --type styx_test::Csv --backend prng --runs 2000
+         --work ${CMAKE_BINARY_DIR}/m3/spec_input)
+set_tests_properties(m3_spec_input_feeds_adapter PROPERTIES PASS_REGULAR_EXPRESSION "styx gate 4/4 differential fuzz: ok")
+add_test(NAME m3_spec_input_explains_mutant COMMAND styx check Csv.spec --spec-root ${PROJECT_SOURCE_DIR}/cpp/testdata/spec_input
+         --impl ${PROJECT_SOURCE_DIR}/cpp/testdata/spec_input/csv.hpp --type styx_test::Csv -D CSV_DROP_LAST_MUTANT
+         --backend prng --runs 2000 --work ${CMAKE_BINARY_DIR}/m3/spec_input_mutant)
+set_tests_properties(m3_spec_input_explains_mutant PROPERTIES
+  PASS_REGULAR_EXPRESSION "shrunk to 1 op\\(s\\).*op 1  \\{ xs := \\[[0-9]+\\] \\}\n      input \"[0-9]+\"\n      spec  [0-9]+.*<-- diverges")
 add_test(NAME m3_check_libfuzzer COMMAND styx ${STYX_CHECK_RB} --backend libfuzzer --runs 20000
          --work ${CMAKE_BINARY_DIR}/m3/fuzz)
 add_test(NAME m3_check_libfuzzer_mutant_shrinks COMMAND styx ${STYX_CHECK_RB} -D STYX_M2_MUTANT
