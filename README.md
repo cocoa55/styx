@@ -49,16 +49,6 @@ In a 3-tier blind-versus-`styx` benchmark on `MatchingV2` (18 clean trials acros
 
 ## Quick start
 
-Run `styx check` from the released container image on the bundled example:
-
-```sh
-docker run --rm ghcr.io/cocoa55/styx:latest check Tally.spec \
-  --spec-root /home/styx/src/examples/tally --impl /home/styx/src/examples/tally/tally.hpp --type example::Tally \
-  --work /tmp/styx
-```
-
-To check your own code, mount it with `-v "$PWD:/work:ro"` and pass `--spec-root /work/<dir>` and `--impl /work/<header>`. Keep `--work` on a writable path such as `/tmp/styx`.
-
 Build and run the full test suite in Docker. The `asan` target runs the same tests with the tools built under AddressSanitizer and UndefinedBehaviorSanitizer:
 
 ```sh
@@ -66,6 +56,16 @@ docker build --target runtime -t styx:ci .
 docker build --target asan .
 docker build --target cli -t styx:cli .
 ```
+
+Run `styx check` from the CLI image on the bundled example:
+
+```sh
+docker run --rm styx:cli check Tally.spec \
+  --spec-root /home/styx/src/examples/tally --impl /home/styx/src/examples/tally/tally.hpp --type example::Tally \
+  --work /tmp/styx
+```
+
+To check your own code, mount it with `-v "$PWD:/work:ro"` and pass `--spec-root /work/<dir>` and `--impl /work/<header>`. Keep `--work` on a writable path such as `/tmp/styx`.
 
 Check an in-tree spec, an out-of-tree spec, or a wrapper linked against prebuilt C code:
 
