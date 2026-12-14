@@ -39,7 +39,7 @@ Imports compiled `.olean` and emits **only** C++23:
 - `<name>_harness.hpp`: self-contained `styx::ByteCursor` (no `FuzzedDataProvider`), `decode_trace`, `execute_trace`, golden wire tests, and AST-driven structural mutation tests.
 - Trace bytes: `Config` then `Op`s to end of input. Transcript: `0x00 Observable (Response Observable)*`, or `0x01 InitErr`; Lean's `StateMachineSpec.transcript` is the reference.
 
-## 4. Transactional 5-Function C ABI (`styx_ffi_bridge.c`)
+## 4. Transactional 6-Function C ABI (`styx_ffi_bridge.c`)
 ```c
 typedef int32_t styx_status;  /* STYX_INIT_REJECTED = 1, STYX_OK = 0, STYX_ERR_HANDLE = -1,
                                  STYX_ERR_DECODE = -2, STYX_ERR_BUF_TOO_SMALL = -3, STYX_ERR_INTERNAL = -4 */
@@ -47,11 +47,13 @@ void    styx_oracle_runtime_init(void);
 styx_status styx_oracle_init(const uint8_t* cfg, size_t len, uint64_t* out_handle);
 styx_status styx_oracle_step(uint64_t h, const uint8_t* op, size_t len, uint8_t* out, size_t* out_len);
 styx_status styx_oracle_observe(uint64_t h, uint8_t* out, size_t* out_len);
+styx_status styx_oracle_input(const uint8_t* op, size_t len, uint8_t* out, size_t* out_len);
 void    styx_oracle_free(uint64_t h);
 ```
 - Init sequence: `lean_initialize_runtime_module()` → `runtime_initialize_<pkg>_<Entry>(1)` (as of Lean 4.36: no world arg, symbol is package-prefixed; spec modules are Lean `module`s that `meta import` the deriving handler, so the runtime initializer never pulls in the Lean compiler) → `lean_io_mark_end_initialization()`.
 - `init` returns `STYX_INIT_REJECTED` with a live handle when the spec's `init` returns `.error`; `observe` on it yields the encoded `InitErr`, and `step` returns `STYX_ERR_HANDLE`. Handles carry a generation, so stale handles fail with `STYX_ERR_HANDLE`.
 - Transactional `step`: serialize response and verify `encoded.size <= *out_len` **before** mutating the free-list handle table.
+- `input` is stateless. It returns the bytes of `SpecInput.input op`, or `STYX_ERR_DECODE` when the spec has no `SpecInput Op` instance.
 - Single-threaded per process (multi-core via `-jobs=N`), with a mutex at the ABI boundary as defense-in-depth.
 
 ## 5. Four Gates & 4-Phase Shrinker
@@ -61,6 +63,8 @@ void    styx_oracle_free(uint64_t h);
 4. **Diff Fuzz + Sanitizers:** Default `hybrid` backend (PRNG `--runs` followed by `libFuzzer` `--fuzz-runs`, falling back to `prng` if no fuzzer runtime exists), with `-fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer`, `UBSAN_OPTIONS=halt_on_error=1:abort_on_error=0:exitcode=78`, `ASAN_OPTIONS=detect_leaks=0:alloc_dealloc_mismatch=0:abort_on_error=0:exitcode=77`. Drivers build with `_LIBCPP_HARDENING_MODE_EXTENSIVE`. Optional white-box `bool check_invariants() const` (exit 4) and `--forbid-allocs` via ASan malloc hooks during `step`/`observe` (exit 5). An uncaught exception, `abort`, or libc++ hardening trap exits 79.
 - **Shrinker (in-process for exits 1/4/5, `--replay-trace` for exits 77/78/79):** (1) truncate at `divergence_step` → (2) binary-search `Config` → (3) `ddmin` over `ops` → (4) shrink `Op` payloads.
 - The minimal trace is printed op by op, spec vs implementation, by `styx-codegen --explain <spec> <trace> [impl-transcript]` (needs `Repr` on the spec's wire types).
+
+- **Spec-built input:** for a parser or codec, declare `instance : SpecInput Op := ⟨fun op => ...⟩` in the spec to build the raw input bytes from the structured op. The adapter calls `styx::<snake>::spec_input(op)` (declared in the contract, defined in the driver) to get those bytes, so it never rebuilds them, and the explanation prints them as an `input` line under each op. If the spec has no instance, the call exits 2.
 
 ## 6. Registering a Spec
 A spec module `M` exposes `M.spec`. Add `styx_oracle <snake> := M.spec` (plus its import) to `Styx/Ffi.lean` and `M` to `STYX_SPECS` in `CMakeLists.txt`. A spec outside this repository needs no registration: `styx check M.spec --spec-root DIR` builds module `M` from `DIR` (a Lean `module` that imports `Styx.Spec`) in a scratch Lake workspace that requires `styx`, then generates its harness and oracle into the work dir. Third-party headers go in with `styx check -I DIR` (passed as `-isystem`, so gate 3 lints only the adapter), and prebuilt third-party code with `--link FILE|FLAG` (appended to the driver and fuzzer link lines; build it with `-fsanitize=address,undefined` so the sanitizers see it).

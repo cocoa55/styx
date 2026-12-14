@@ -26,6 +26,7 @@ STYX_API styx_status styx_oracle_init(const uint8_t *cfg, size_t len, uint64_t *
 STYX_API styx_status styx_oracle_step(uint64_t handle, const uint8_t *op, size_t len, uint8_t *out,
                                   size_t *out_len);
 STYX_API styx_status styx_oracle_observe(uint64_t handle, uint8_t *out, size_t *out_len);
+STYX_API styx_status styx_oracle_input(const uint8_t *op, size_t len, uint8_t *out, size_t *out_len);
 STYX_API void styx_oracle_free(uint64_t handle);
 STYX_API uint64_t styx_lcg_next(uint64_t state);
 STYX_API uint64_t styx_lcg_iter(uint64_t steps, uint64_t state);

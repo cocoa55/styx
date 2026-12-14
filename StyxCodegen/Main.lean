@@ -481,6 +481,7 @@ unsafe def generate (specName : Name) (outDir : System.FilePath) : MetaM Unit :=
     let contract :=
       s!"#ifndef {guard}\n#define {guard}\n\n#include <concepts>\n#include <cstdint>\n#include <expected>\n#include <optional>\n#include <string>\n#include <variant>\n#include <vector>\n\n" ++
       s!"namespace {ns} \{\n\n{types}namespace spec \{\n{aliases}}\n\n" ++
+      "[[nodiscard]] std::vector<std::uint8_t> spec_input(const spec::Op& op);\n\n" ++
       "template <class T>\nconcept Implementation =\n    std::movable<T> &&\n" ++
       "    requires(const spec::Config& config) {\n      { T::create(config) } -> std::same_as<std::expected<T, spec::InitError>>;\n    } &&\n" ++
       "    requires(T& machine, const spec::Op& op) {\n      { machine.step(op) } -> std::same_as<spec::Response>;\n    } &&\n" ++

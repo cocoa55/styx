@@ -58,7 +58,23 @@ def decodeImpl (n : Nat) : List UInt8 → Option (Outcome Response Observable In
     | .error _ => none
   | _ => none
 
-variable [Repr Config] [Repr Op] [Repr Response] [Repr Observable] [Repr InitErr]
+variable [Repr Config] [Repr Op] [Repr Response] [Repr Observable] [Repr InitErr] [SpecInput? Op]
+
+def escapeByte (b : UInt8) : String :=
+  if b == 92 then "\\\\"
+  else if b == 34 then "\\\""
+  else if b == 13 then "\\r"
+  else if b == 10 then "\\n"
+  else if b == 9 then "\\t"
+  else if 32 ≤ b ∧ b < 127 then (Char.ofNat b.toNat).toString
+  else
+    let h := Nat.toDigits 16 b.toNat
+    "\\x" ++ String.ofList (if h.length < 2 then '0' :: h else h)
+
+def inputLine (op : Op) : String :=
+  match SpecInput?.input? op with
+  | none => ""
+  | some bytes => s!"      input \"{String.join (bytes.map escapeByte)}\"\n"
 
 def describe (o : Outcome Response Observable InitErr) : String :=
   match o with
@@ -89,7 +105,7 @@ def explain (spec : StateMachineSpec Config State Op Response Observable InitErr
     | _ => []
   let mut diverged := actual.isSome && !initSame
   for ((op, (r, o)), i) in (ops.zip specSteps).zipIdx do
-    out := out ++ s!"op {i + 1}  {fmt op}\n"
+    out := out ++ s!"op {i + 1}  {fmt op}\n" ++ inputLine op
     out := out ++ s!"      spec  {stepLine r o}\n"
     match implSteps[i]? with
     | some (r', o') =>
@@ -132,7 +148,7 @@ def explainRelational (spec : RelationalSpec Config State Op Response Observable
     let mut cur := s0
     let mut diverged := actual.isSome && !initSame
     for (op, i) in ops.zipIdx do
-      out := out ++ s!"op {i + 1}  {fmt op}\n"
+      out := out ++ s!"op {i + 1}  {fmt op}\n" ++ inputLine op
       match implSteps[i]? with
       | some (r', o') =>
         if diverged then

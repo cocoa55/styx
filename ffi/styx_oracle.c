@@ -16,6 +16,7 @@
 extern lean_object *STYX_LEAN(_init)(lean_object *cfg);
 extern lean_object *STYX_LEAN(_step)(lean_object *state, lean_object *op);
 extern lean_object *STYX_LEAN(_observe)(lean_object *state);
+extern lean_object *STYX_LEAN(_input)(lean_object *op);
 extern void styx_bridge_require_init(void);
 
 typedef struct {
@@ -154,6 +155,18 @@ styx_status styx_oracle_observe(uint64_t handle, uint8_t *out, size_t *out_len) 
     lean_dec(bytes);
   }
   pthread_mutex_unlock(&g_lock);
+  return status;
+}
+
+styx_status styx_oracle_input(const uint8_t *op, size_t len, uint8_t *out, size_t *out_len) {
+  styx_bridge_require_init();
+  if (op == NULL && len != 0U) return STYX_ERR_INTERNAL;
+  pthread_mutex_lock(&g_lock);
+  lean_object *res = STYX_LEAN(_input)(to_byte_array(op, len));
+  styx_status status = STYX_ERR_DECODE;
+  if (!lean_is_scalar(res)) status = copy_out(lean_ctor_get(res, 0), out, out_len);
+  pthread_mutex_unlock(&g_lock);
+  lean_dec(res);
   return status;
 }
 

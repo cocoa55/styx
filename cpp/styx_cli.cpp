@@ -334,6 +334,8 @@ int check(const Options& o) {
       driver_tu,
       "#include \"" + impl.string() + "\"\n#include \"" + snake + "_harness.hpp\"\n#include \"styx_check.hpp\"\n\n" +
           "using StyxHarness = styx::" + snake + "::Harness;\nusing StyxImpl = " + o.type + ";\n\n" +
+          "std::vector<std::uint8_t> styx::" + snake + "::spec_input(const spec::Op& op) {\n" +
+          "  return styx::check::spec_input(styx::encode_bytes(op));\n}\n\n" +
           "#if defined(STYX_LIBFUZZER)\n" +
           "extern \"C\" int LLVMFuzzerTestOneInput(const std::uint8_t* data, std::size_t size) {\n" +
           "  return styx::check::fuzz_one<StyxHarness, StyxImpl>(data, size, " + o.max_ops + ");\n}\n" +
