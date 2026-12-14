@@ -1,6 +1,5 @@
 #include <fcntl.h>
 #include <spawn.h>
-#include <signal.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -118,6 +117,30 @@ int run(const std::vector<std::string>& argv, const std::optional<std::string>& 
         const std::vector<std::string>& extra_env = {}, const std::optional<std::string>& stderr_path = std::nullopt) {
   return wait_for(spawn(argv, cwd, extra_env, stderr_path));
 }
+
+class BackgroundJob {
+ public:
+  BackgroundJob() = default;
+  BackgroundJob(const BackgroundJob&) = delete;
+  BackgroundJob& operator=(const BackgroundJob&) = delete;
+  BackgroundJob(BackgroundJob&&) = delete;
+  BackgroundJob& operator=(BackgroundJob&&) = delete;
+  ~BackgroundJob() { static_cast<void>(wait()); }
+
+  void start(const std::vector<std::string>& argv, const std::string& stderr_path) {
+    static_cast<void>(wait());
+    pid_ = spawn(argv, std::nullopt, {}, stderr_path);
+  }
+  [[nodiscard]] bool started() const { return pid_ >= 0; }
+  int wait() {
+    if (pid_ < 0) return 127;
+    const int rc = wait_for(pid_);
+    pid_ = -1;
+    return rc;
+  }
+ private:
+  pid_t pid_ = -1;
+};
 
 std::string read_text(const fs::path& path) {
   std::ifstream in(path, std::ios::binary);
@@ -607,7 +630,7 @@ int check(const Options& o) {
   const fs::path fuzzer_log = work / "fuzzer_build.log";
   const bool wants_fuzzer = o.backend == "libfuzzer" ||
                             (o.backend == "hybrid" && fs::exists(STYX_FUZZER_RT) && o.fuzz_runs != "0");
-  pid_t fuzzer_build = -1;
+  BackgroundJob fuzzer_build;
   if (wants_fuzzer) {
 #if defined(__APPLE__)
     std::vector<std::string> fbuild{STYX_CXX, driver_tu.string(), "-o", fuzzer.string(),
@@ -623,12 +646,11 @@ int check(const Options& o) {
     fbuild.insert(fbuild.end(), link.begin(), link.end());
     fbuild.insert(fbuild.end(), {"-Wl,--whole-archive", STYX_FUZZER_RT, "-Wl,--no-whole-archive", STYX_LIBSTDCXX});
 #endif
-    fuzzer_build = spawn(fbuild, std::nullopt, {}, fuzzer_log.string());
+    fuzzer_build.start(fbuild, fuzzer_log.string());
   }
   const auto finish_fuzzer_build = [&]() -> int {
-    if (fuzzer_build < 0) return wants_fuzzer ? 127 : 0;
-    const int frc = wait_for(fuzzer_build);
-    fuzzer_build = -1;
+    if (!fuzzer_build.started()) return wants_fuzzer ? 127 : 0;
+    const int frc = fuzzer_build.wait();
     if (frc != 0) std::fputs(read_text(fuzzer_log).c_str(), stderr);
     return frc;
   };
@@ -636,14 +658,8 @@ int check(const Options& o) {
   build.insert(build.end(), flags.begin(), flags.end());
   build.insert(build.end(), san.begin(), san.end());
   build.insert(build.end(), link.begin(), link.end());
-  const auto cancel_fuzzer_build = [&] {
-    if (fuzzer_build < 0) return;
-    kill(fuzzer_build, SIGTERM);
-    static_cast<void>(wait_for(fuzzer_build));
-    fuzzer_build = -1;
-  };
   if (run(build) != 0) {
-    cancel_fuzzer_build();
+    static_cast<void>(fuzzer_build.wait());
     gate(4, "differential fuzz", 1);
     return kGateFailed;
   }
@@ -680,7 +696,7 @@ int check(const Options& o) {
   } else {
     rc = run_libfuzzer_pass(o.runs);
   }
-  cancel_fuzzer_build();
+  static_cast<void>(fuzzer_build.wait());
   gate(4, "differential fuzz", rc);
   const fs::path minimal = artifact.string() + ".min";
   if (rc == 80 && fs::exists(minimal)) {
