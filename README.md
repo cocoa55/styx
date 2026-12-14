@@ -22,15 +22,22 @@ Every `styx check` run executes four gates in order and stops at the first failu
 3. **Safe-subset lint.** `clang-tidy` checks your implementation header against `.clang-tidy` to block raw owning pointers, C-style casts, and unchecked narrowing conversions.
 4. **Hybrid fuzzing, sanitizers, and shrinking.** The default `hybrid` backend runs a seeded PRNG with a per-trace `ValuePool` followed by coverage-guided `libFuzzer` over a transactional 5-function C ABI. It calls optional white-box `bool check_invariants() const` methods, enforces zero hot-path heap allocations under `--forbid-allocs`, links prebuilt third-party libraries via `--link FILE|FLAG`, and shrinks failures with structural shrinking (`Candidates<T>`) before byte-level delta debugging (`ddmin`). Crashes run on a 1 MiB alternate signal stack so implementation segfaults produce shrunk traces and Lean oracle crashes report exit code 80.
 
+## Comparing two implementations
+
+`styx check --impl-b <header>` runs two implementations of the same specification against each other, not just each against the Lean model. Both implementations see the same generated inputs. `styx` reports the first input where their responses differ, then replays that input through the Lean specification to say which implementation is correct.
+
+This finds version regressions and parser differences that checking against the model alone misses. A change that one version accepts and a later version rejects is hidden when each version is checked against the model, because the two versions share many quirks that both deviate on. Comparing the two versions directly shows only the inputs where they disagree, which is also how a front-end and back-end parser desynchronize. `--keep-going N` reports up to N distinct differences in one run instead of stopping at the first.
+
 ## Evidence so far
 
 ### Real C and C++ codebases
 
-Running `styx` against four open-source targets shows where a proven oracle beats crash-only fuzzers and where it adds less value:
+Running `styx` against five open-source targets shows where a proven oracle beats crash-only fuzzers and where it adds less value:
 
 - **`cpp-httplib` historical replay.** Across `ChunkedDecoder` and `FormDataParser` written as `RelationalSpec` models, `styx` caught 4 of 4 past non-crashing framing, request-smuggling, and multipart bugs (`87d62db`, `#2585`, `#2159`, and `#2557`) within 22 traces and shrank each to 1 operation. Bug `#2557` stayed live for 14 months, including over 2 months under `cpp-httplib`'s crash-only OSS-Fuzz target, because accepting or splitting framing incorrectly never crashes.
 - **`CRoaring` historical replay and audit.** On 32-bit historical commits, `styx` caught 4 of 8 targeted past bugs (`#933`, `#928`, `#889`, and `#944`) and wired `roaring_bitmap_internal_validate` directly into `check_invariants()`. Over 1.2M PRNG traces and 2M `libFuzzer` runs on `master` found no new bugs, because `CRoaring` already ships a `std::set` checker and runs on OSS-Fuzz.
-- **`aklomp/base64` SIMD audit.** Running all codec configurations under UBSan caught signed-shift undefined behavior (`1 << 31` in `lib/codec_choose.c`) on the first auto-detected AVX-512 trace.
+- **`llhttp` historical replay and version diff.** Written as a `RelationalSpec` HTTP/1.1 request model from RFC 9112, `styx` replayed past request-smuggling fixes and caught each within a handful of traces: the `Content-Length` trailing-space bug (CVE-2021-22959), the bare-LF chunk extension (CVE-2021-22960), and the bare-CR header line ending (CVE-2023-30589). Comparing llhttp 6.0.9 against 6.0.10 with `--impl-b` isolated a single-version fix that checking each version against the model could not, because both versions share many lenient behaviors.
+- **`aklomp/base64` SIMD audit.** Running all codec configurations under UBSan caught signed-shift undefined behavior (`1 << 31` in `lib/codec_choose.c`) on the first auto-detected AVX-512 trace. The fix is submitted upstream as [aklomp/base64#182](https://github.com/aklomp/base64/pull/182).
 
 ### AI agent loop
 
