@@ -37,6 +37,7 @@ struct Options {
   std::optional<std::string> spec_root;
   std::vector<std::string> defines;
   std::vector<std::string> includes;
+  std::vector<std::string> links;
 };
 
 int run(const std::vector<std::string>& argv, const std::optional<std::string>& cwd = std::nullopt,
@@ -340,7 +341,7 @@ int check(const Options& o) {
   std::vector<std::string> san{"-O1", "-g", "-fno-omit-frame-pointer", "-fno-sanitize-recover=all", "-DSTYX_SANITIZED",
                                "-D_LIBCPP_HARDENING_MODE=_LIBCPP_HARDENING_MODE_EXTENSIVE"};
   if (o.forbid_allocs) san.emplace_back("-DSTYX_FORBID_ALLOCS");
-  const std::vector<std::string> link{
+  std::vector<std::string> link{
       "-L" + oracle_dir.string(), "-lstyx_oracle_" + snake,
 #if defined(__APPLE__)
       "-Wl,-rpath," + oracle_dir.string(), "-Wl,-rpath," + std::string(STYX_LEAN_LIBDIR)
@@ -348,6 +349,7 @@ int check(const Options& o) {
       "-Wl,-rpath," + oracle_dir.string() + ":" + STYX_LEAN_LIBDIR
 #endif
   };
+  for (const auto& l : o.links) link.push_back(fs::exists(l) ? fs::absolute(l).string() : l);
   const fs::path driver = work / "driver";
   std::vector<std::string> build{STYX_CXX, driver_tu.string(), "-o", driver.string(), "-fsanitize=address,undefined"};
   build.insert(build.end(), flags.begin(), flags.end());
@@ -424,7 +426,8 @@ int usage() {
   std::fprintf(stderr,
                "usage: styx check <Spec.decl> --impl <header> --type <C++ type> [--backend hybrid|prng|libfuzzer]\n"
                "                  [--runs N] [--fuzz-runs N] [--seed N] [--max-ops N] [--forbid-allocs]\n"
-               "                  [--work DIR] [--spec-root DIR] [-D NAME[=VALUE]]... [-I DIR]...\n");
+               "                  [--work DIR] [--spec-root DIR] [-D NAME[=VALUE]]... [-I DIR]...\n"
+               "                  [--link FILE|FLAG]...\n");
   return kUsage;
 }
 
@@ -465,6 +468,8 @@ int main(int argc, char** argv) try {
       o.defines.push_back(v);
     } else if (a == "-I") {
       o.includes.push_back(v);
+    } else if (a == "--link") {
+      o.links.push_back(v);
     } else {
       return usage();
     }
