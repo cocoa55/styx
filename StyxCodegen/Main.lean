@@ -235,7 +235,7 @@ def emitCodec (ns : String) (t : UserType) : M String := do
       dec := dec ++ s!"    auto {f}_ = Codec<{cq}>::decode(in);\n    if (!{f}_) return std::nullopt;\n"
       vals := vals.push s!"*{f}_"
       oks := oks.push s!"Ranges<{cq}>::ok(value.{f})"
-      cands := cands ++ s!"    for (auto&& c : Candidates<{cq}>::of(value.{f})) \{\n      {qn} v = value;\n      v.{f} = std::move(c);\n      out.push_back(std::move(v));\n    }\n"
+      cands := cands ++ s!"    for (auto&& c : Candidates<{cq}>::of(value.{f})) \{\n      {qn} v = value;\n      v.{f} = c;\n      out.push_back(v);\n    }\n"
       match ranges[i]?.join, ranges[i]?.join.bind fun (lo, hi) => do return (← intLiteralOf ty lo, ← intLiteralOf ty hi) with
       | some _, some (lo, hi) =>
         arbs := arbs.push s!"arbitrary_in<{cq}>(rng, {lo}, {hi})"

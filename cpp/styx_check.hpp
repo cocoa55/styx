@@ -732,7 +732,7 @@ class Shrinker {
       improved = false;
       for (auto&& c : Candidates<T>::of(value)) {
         if (Ranges<T>::ok(c) && rebuild(c)) {
-          value = std::move(c);
+          value = c;
           improved = true;
           break;
         }

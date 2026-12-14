@@ -82,7 +82,7 @@ struct Candidates<std::optional<T>> {
     std::vector<std::optional<T>> out;
     if (!value) return out;
     out.emplace_back(std::nullopt);
-    for (auto&& c : Candidates<T>::of(*value)) out.emplace_back(std::move(c));
+    for (auto&& c : Candidates<T>::of(*value)) out.emplace_back(c);
     return out;
   }
 };
@@ -100,13 +100,13 @@ struct Candidates<std::vector<T>> {
     for (std::size_t i = 0; i < n; ++i) {
       std::vector<T> fewer = value;
       fewer.erase(fewer.begin() + static_cast<std::ptrdiff_t>(i));
-      out.push_back(std::move(fewer));
+      out.push_back(fewer);
     }
     for (std::size_t i = 0; i < n; ++i) {
       for (auto&& c : Candidates<T>::of(value[i])) {
         std::vector<T> changed = value;
-        changed[i] = std::move(c);
-        out.push_back(std::move(changed));
+        changed[i] = c;
+        out.push_back(changed);
       }
     }
     return out;
@@ -119,7 +119,7 @@ struct Candidates<std::variant<Ts...>> {
     return std::visit(
         [](const auto& alt) {
           std::vector<std::variant<Ts...>> out;
-          for (auto&& c : Candidates<std::decay_t<decltype(alt)>>::of(alt)) out.emplace_back(std::move(c));
+          for (auto&& c : Candidates<std::decay_t<decltype(alt)>>::of(alt)) out.emplace_back(c);
           return out;
         },
         value);
