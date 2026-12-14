@@ -65,7 +65,16 @@ int run(const std::vector<std::string>& argv, const std::optional<std::string>& 
   env.push_back(nullptr);
   posix_spawn_file_actions_t actions;
   posix_spawn_file_actions_init(&actions);
-  if (cwd) posix_spawn_file_actions_addchdir_np(&actions, cwd->c_str());
+  if (cwd) {
+#if defined(__clang__)
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+#endif
+    posix_spawn_file_actions_addchdir_np(&actions, cwd->c_str());
+#if defined(__clang__)
+#pragma clang diagnostic pop
+#endif
+  }
   pid_t pid = 0;
   const int rc = posix_spawnp(&pid, args[0], &actions, nullptr, args.data(), env.data());
   posix_spawn_file_actions_destroy(&actions);
@@ -216,16 +225,26 @@ int build_external(const Options& o, const fs::path& spec_root, const std::strin
   const auto built = fs::last_write_time(oracle, ec);
   if (!ec && built > newest(inputs)) return 0;
   std::vector<std::string> cc{STYX_CC, "-shared", "-fPIC", "-O2", "-w", "-pthread", "-fstack-protector-strong",
-                              "-fstack-clash-protection", "-ffunction-sections", "-fdata-sections",
+                              "-ffunction-sections", "-fdata-sections",
                               std::string("-I") + STYX_LEAN_INCLUDE, std::string("-I") + STYX_SOURCE_DIR + "/ffi",
                               "-DSTYX_ORACLE=" + snake, "-DSTYX_EXTRA_INIT=runtime_initialize_styxext_StyxExt"};
+#if !defined(__APPLE__)
+  cc.emplace_back("-fstack-clash-protection");
+#endif
   for (const auto& c : inputs) {
     if (c.ends_with(".c")) cc.push_back(c);
   }
+#if defined(__APPLE__)
+  cc.insert(cc.end(), {"-o", oracle.string(), "-L" + std::string(STYX_LEAN_LIBDIR), "-lleanshared",
+                       "-Wl,-rpath," + std::string(STYX_LEAN_LIBDIR),
+                       "-Wl,-install_name,@rpath/" + oracle.filename().string(),
+                       "-Wl,-dead_strip", "-Wl,-undefined,dynamic_lookup"});
+#else
   cc.insert(cc.end(), {"-o", oracle.string(), "-L" + std::string(STYX_LEAN_LIBDIR), "-lleanshared",
                        std::string("-Wl,-rpath,") + STYX_LEAN_LIBDIR, "-Wl,-z,relro,-z,now,-z,noexecstack",
                        "-Wl,--as-needed", "-Wl,--gc-sections",
                        std::string("-Wl,--version-script=") + STYX_SOURCE_DIR + "/ffi/styx_oracle.map"});
+#endif
   return run(cc);
 }
 
@@ -257,7 +276,7 @@ int check(const Options& o) {
   const fs::path gen = work / "gen";
   const fs::path impl = fs::absolute(o.impl);
   const fs::path oracle_dir = o.spec_root ? work : fs::path(STYX_BUILD_DIR);
-  const fs::path oracle = oracle_dir / ("libstyx_oracle_" + snake + ".so");
+  const fs::path oracle = oracle_dir / ("libstyx_oracle_" + snake + std::string(STYX_SHLIB_EXT));
   const fs::path lake_dir = o.spec_root ? work / "lake" : fs::path(STYX_SOURCE_DIR);
   fs::create_directories(work);
   if (!fs::exists(impl)) {
@@ -318,8 +337,14 @@ int check(const Options& o) {
           "extern \"C\" const char* __ubsan_default_options() { return \"halt_on_error=1:exitcode=78:print_stacktrace=1\"; }\n");
   const std::vector<std::string> san{"-O1", "-g", "-fno-omit-frame-pointer", "-fno-sanitize-recover=all", "-DSTYX_SANITIZED",
                                      "-D_LIBCPP_HARDENING_MODE=_LIBCPP_HARDENING_MODE_EXTENSIVE"};
-  const std::vector<std::string> link{"-L" + oracle_dir.string(), "-lstyx_oracle_" + snake,
-                                      "-Wl,-rpath," + oracle_dir.string() + ":" + STYX_LEAN_LIBDIR};
+  const std::vector<std::string> link{
+      "-L" + oracle_dir.string(), "-lstyx_oracle_" + snake,
+#if defined(__APPLE__)
+      "-Wl,-rpath," + oracle_dir.string(), "-Wl,-rpath," + std::string(STYX_LEAN_LIBDIR)
+#else
+      "-Wl,-rpath," + oracle_dir.string() + ":" + STYX_LEAN_LIBDIR
+#endif
+  };
   const fs::path driver = work / "driver";
   std::vector<std::string> build{STYX_CXX, driver_tu.string(), "-o", driver.string(), "-fsanitize=address,undefined"};
   build.insert(build.end(), flags.begin(), flags.end());
@@ -340,12 +365,20 @@ int check(const Options& o) {
     }
   } else {
     const fs::path fuzzer = work / "fuzzer";
+#if defined(__APPLE__)
+    std::vector<std::string> fbuild{STYX_CXX, driver_tu.string(), "-o", fuzzer.string(),
+                                    "-fsanitize=fuzzer,address,undefined", "-DSTYX_LIBFUZZER"};
+    fbuild.insert(fbuild.end(), flags.begin(), flags.end());
+    fbuild.insert(fbuild.end(), san.begin(), san.end());
+    fbuild.insert(fbuild.end(), link.begin(), link.end());
+#else
     std::vector<std::string> fbuild{STYX_CXX, driver_tu.string(), "-o", fuzzer.string(),
                                     "-fsanitize=fuzzer-no-link,address,undefined", "-DSTYX_LIBFUZZER"};
     fbuild.insert(fbuild.end(), flags.begin(), flags.end());
     fbuild.insert(fbuild.end(), san.begin(), san.end());
     fbuild.insert(fbuild.end(), link.begin(), link.end());
     fbuild.insert(fbuild.end(), {"-Wl,--whole-archive", STYX_FUZZER_RT, "-Wl,--no-whole-archive", STYX_LIBSTDCXX});
+#endif
     if (run(fbuild) != 0) {
       gate(4, "differential fuzz", 1);
       return kGateFailed;

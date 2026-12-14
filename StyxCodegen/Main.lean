@@ -453,13 +453,15 @@ unsafe def generate (specName : Name) (outDir : System.FilePath) : MetaM Unit :=
     let mut aliases := ""
     for (r, c) in roleTys do
       aliases := aliases ++ s!"using {r} = {cppQualify ns c};\n"
+    let guard := s!"STYX_{file.toUpper}_CONTRACT_HPP"
     let contract :=
-      "#pragma once\n\n#include <concepts>\n#include <cstdint>\n#include <expected>\n#include <optional>\n#include <string>\n#include <variant>\n#include <vector>\n\n" ++
+      s!"#ifndef {guard}\n#define {guard}\n\n#include <concepts>\n#include <cstdint>\n#include <expected>\n#include <optional>\n#include <string>\n#include <variant>\n#include <vector>\n\n" ++
       s!"namespace {ns} \{\n\n{types}namespace spec \{\n{aliases}}\n\n" ++
       "template <class T>\nconcept Implementation =\n    std::movable<T> &&\n" ++
       "    requires(const spec::Config& config) {\n      { T::create(config) } -> std::same_as<std::expected<T, spec::InitError>>;\n    } &&\n" ++
       "    requires(T& machine, const spec::Op& op) {\n      { machine.step(op) } -> std::same_as<spec::Response>;\n    } &&\n" ++
-      "    requires(const T& machine) {\n      { machine.observe() } -> std::same_as<spec::Observable>;\n    };\n\n}\n"
+      "    requires(const T& machine) {\n      { machine.observe() } -> std::same_as<spec::Observable>;\n    };\n\n}\n\n" ++
+      s!"#endif\n"
     let mut codecs := ""
     for t in st.order do
       codecs := codecs ++ (← emitCodec ns t)

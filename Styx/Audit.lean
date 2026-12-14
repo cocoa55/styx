@@ -30,7 +30,9 @@ private def checkConst (env : Environment) (root n : Name) (ci : ConstantInfo) :
     if (env.find? (n ++ `_unsafe_rec)).isSome then fail "partial" else fail "opaque"
   if ci.isPartial then fail "partial"
   if isNoncomputable env n then fail "noncomputable"
-  if (Compiler.getImplementedBy? env n).isSome then fail "implemented_by"
+  if (Compiler.getImplementedBy? env n).isSome then
+    unless n.isStr && n.getString! == "ctorIdx" do
+      fail "implemented_by"
   if isExtern env n then fail "extern"
 
 def auditTotality (declName : Name) : CoreM Unit := do

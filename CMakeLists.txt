@@ -100,6 +100,8 @@ function(styx_lean_library name map)
       $<$<NOT:$<BOOL:${STYX_SANITIZE}>>:-Wl,--no-undefined> -Wl,--gc-sections
       -Wl,--version-script=${PROJECT_SOURCE_DIR}/ffi/${map})
     set_property(TARGET ${name} APPEND PROPERTY LINK_DEPENDS ${PROJECT_SOURCE_DIR}/ffi/${map})
+  elseif(APPLE)
+    target_link_options(${name} PRIVATE -Wl,-dead_strip -Wl,-undefined,dynamic_lookup)
   endif()
 endfunction()
 
@@ -167,8 +169,16 @@ set_tests_properties(m2_mutant_is_caught PROPERTIES
 find_program(STYX_CLANG_TIDY NAMES clang-tidy-18 clang-tidy REQUIRED)
 execute_process(COMMAND ${CMAKE_CXX_COMPILER} -print-resource-dir OUTPUT_VARIABLE STYX_CLANG_RESOURCE_DIR
                 OUTPUT_STRIP_TRAILING_WHITESPACE COMMAND_ERROR_IS_FATAL ANY)
-execute_process(COMMAND ${CMAKE_CXX_COMPILER} -print-file-name=libstdc++.so.6 OUTPUT_VARIABLE STYX_LIBSTDCXX
-                OUTPUT_STRIP_TRAILING_WHITESPACE COMMAND_ERROR_IS_FATAL ANY)
+if(APPLE)
+  set(STYX_LIBSTDCXX "")
+  set(STYX_FUZZER_RT "${STYX_CLANG_RESOURCE_DIR}/lib/darwin/libclang_rt.fuzzer_osx.a")
+  set(STYX_SHLIB_EXT ".dylib")
+else()
+  execute_process(COMMAND ${CMAKE_CXX_COMPILER} -print-file-name=libstdc++.so.6 OUTPUT_VARIABLE STYX_LIBSTDCXX
+                  OUTPUT_STRIP_TRAILING_WHITESPACE COMMAND_ERROR_IS_FATAL ANY)
+  set(STYX_FUZZER_RT "${STYX_CLANG_RESOURCE_DIR}/lib/linux/libclang_rt.fuzzer-x86_64.a")
+  set(STYX_SHLIB_EXT ".so")
+endif()
 
 string(REPLACE ";" ":" STYX_IR_SOURCES "${STYX_IR_C}")
 add_executable(styx cpp/styx_cli.cpp)
@@ -184,8 +194,9 @@ target_compile_definitions(styx PRIVATE
   STYX_IR_SOURCES="${STYX_IR_SOURCES}"
   STYX_CLANG_TIDY="${STYX_CLANG_TIDY}"
   STYX_LEAN_LIBDIR="${LEAN_LIBDIR}"
-  STYX_FUZZER_RT="${STYX_CLANG_RESOURCE_DIR}/lib/linux/libclang_rt.fuzzer-x86_64.a"
-  STYX_LIBSTDCXX="${STYX_LIBSTDCXX}")
+  STYX_FUZZER_RT="${STYX_FUZZER_RT}"
+  STYX_LIBSTDCXX="${STYX_LIBSTDCXX}"
+  STYX_SHLIB_EXT="${STYX_SHLIB_EXT}")
 foreach(oracle IN LISTS STYX_ORACLES)
   add_dependencies(styx styx_oracle_${oracle})
 endforeach()
