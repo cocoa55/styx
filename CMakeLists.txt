@@ -285,6 +285,10 @@ set(STYX_CHECK_OOT check Tally.spec --spec-root ${PROJECT_SOURCE_DIR}/examples/t
 add_test(NAME m5_out_of_tree_check COMMAND styx ${STYX_CHECK_OOT} --runs 3000 --work ${CMAKE_BINARY_DIR}/m5/oot)
 add_test(NAME m5_out_of_tree_mutant_shrinks COMMAND styx ${STYX_CHECK_OOT} -D TALLY_MUTANT --runs 3000
          --work ${CMAKE_BINARY_DIR}/m5/oot_mutant)
+add_test(NAME m5_shrink_removes_list_elements COMMAND styx ${STYX_CHECK_OOT} -D TALLY_BATCH_MUTANT --runs 3000
+         --work ${CMAKE_BINARY_DIR}/m5/oot_batch)
+set_tests_properties(m5_shrink_removes_list_elements PROPERTIES
+  PASS_REGULAR_EXPRESSION "shrunk to 1 op\\(s\\).*Op.addAll \\{ items := \\[[0-9]+\\] \\}")
 add_test(NAME m5_cpp_range_bounds_list_length COMMAND styx ${STYX_CHECK_OOT} -D TALLY_BATCH_PROBE --runs 3000
          --work ${CMAKE_BINARY_DIR}/m5/oot_len)
 add_library(styx_tally_c STATIC examples/tally/tally_c.c)
