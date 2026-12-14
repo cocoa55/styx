@@ -72,26 +72,3 @@ jobs:
           subject-name: ${{ env.IMAGE }}
           subject-digest: ${{ steps.push.outputs.digest }}
           push-to-registry: true
-
-  github-release:
-    needs: image
-    runs-on: ubuntu-24.04
-    timeout-minutes: 10
-    permissions:
-      contents: write
-    steps:
-      - name: Create the GitHub release
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          TAG: ${{ github.ref_name }}
-          IMAGE: ghcr.io/${{ github.repository }}
-        run: |
-          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            exit 0
-          fi
-          flags=(--verify-tag --generate-notes)
-          if [[ "$TAG" == *-* ]]; then
-            flags+=(--prerelease)
-          fi
-          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" "${flags[@]}" \
-            --notes "Container image: \`docker pull ${IMAGE}:${TAG}\`"
