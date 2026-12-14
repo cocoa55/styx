@@ -1,5 +1,7 @@
 # styx — Agent Rules
 
+See `VISION.md` for goals and roadmap; pick from it once all milestones are checked.
+
 ## Hard Constraints (Irreducible)
 - **Zero Lean in production C++23.** Lean 4 exists only at build/test time.
 - **Never weaken a spec or test to pass.** No `sorry`, `partial`, or `unsafe` in specs.
