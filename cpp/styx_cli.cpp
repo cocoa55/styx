@@ -398,7 +398,7 @@ int check(const Options& o) {
 
   if (o.backend == "prng" || o.backend == "hybrid") {
     rc = run({driver.string(), "--seed", o.seed, "--runs", o.runs, "--max-ops", o.max_ops, "--artifact", artifact.string()});
-    if ((rc == 77 || rc == 78 || rc == 79) && fs::exists(artifact)) {
+    if ((rc == 77 || rc == 78 || rc == 79 || rc == 80) && fs::exists(artifact)) {
       static_cast<void>(run({driver.string(), "--shrink", artifact.string()}));
     }
     if (rc == 0 && o.backend == "hybrid" && fs::exists(STYX_FUZZER_RT) && o.fuzz_runs != "0") {
@@ -409,7 +409,11 @@ int check(const Options& o) {
   }
   gate(4, "differential fuzz", rc);
   const fs::path minimal = artifact.string() + ".min";
-  if (rc != 0 && fs::exists(minimal)) {
+  if (rc == 80 && fs::exists(minimal)) {
+    std::printf("styx: the Lean oracle crashed on this trace, so the spec needs fixing (for example, recursion too deep "
+                "for the native stack); the implementation was not at fault\n");
+    std::printf("styx: replay with %s --replay-trace %s\n", driver.c_str(), minimal.c_str());
+  } else if (rc != 0 && fs::exists(minimal)) {
     const fs::path transcript = artifact.string() + ".impl";
     fs::remove(transcript, ec);
     static_cast<void>(run({driver.string(), "--replay-trace", minimal.string(), "--impl-transcript", transcript.string()}));

@@ -222,6 +222,16 @@ add_test(NAME m3_check_ub_mutant_shrinks COMMAND styx ${STYX_CHECK_RB} -D STYX_M
          --runs 3000 --work ${CMAKE_BINARY_DIR}/m3/ub)
 add_test(NAME m3_check_throw_mutant_explains COMMAND styx ${STYX_CHECK_RB} -D STYX_M3_THROW_MUTANT
          --runs 3000 --work ${CMAKE_BINARY_DIR}/m3/throw)
+add_test(NAME m3_oracle_crash_is_reported COMMAND styx check Deep.spec --spec-root ${PROJECT_SOURCE_DIR}/cpp/testdata/oracle_crash
+         --impl ${PROJECT_SOURCE_DIR}/cpp/testdata/oracle_crash/deep.hpp --type styx_test::Deep --backend prng --runs 300
+         --max-ops 128 --work ${CMAKE_BINARY_DIR}/m3/oracle_crash)
+set_tests_properties(m3_oracle_crash_is_reported PROPERTIES
+  PASS_REGULAR_EXPRESSION "styx shrink: exit 80, [0-9]+ ops -> shrunk to 41 op\\(s\\).*the implementation was not at fault")
+add_test(NAME m3_impl_segv_keeps_trace COMMAND styx check Deep.spec --spec-root ${PROJECT_SOURCE_DIR}/cpp/testdata/oracle_crash
+         --impl ${PROJECT_SOURCE_DIR}/cpp/testdata/oracle_crash/deep.hpp --type styx_test::Deep -D DEEP_IMPL_SEGV
+         --backend prng --runs 300 --max-ops 30 --work ${CMAKE_BINARY_DIR}/m3/impl_segv)
+set_tests_properties(m3_impl_segv_keeps_trace PROPERTIES
+  PASS_REGULAR_EXPRESSION "SUMMARY: AddressSanitizer: SEGV.*styx shrink: exit 7[78], [0-9]+ ops -> shrunk to 4 op\\(s\\)")
 add_test(NAME m3_check_libfuzzer COMMAND styx ${STYX_CHECK_RB} --backend libfuzzer --runs 20000
          --work ${CMAKE_BINARY_DIR}/m3/fuzz)
 add_test(NAME m3_check_libfuzzer_mutant_shrinks COMMAND styx ${STYX_CHECK_RB} -D STYX_M2_MUTANT
