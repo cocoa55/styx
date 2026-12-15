@@ -39,6 +39,7 @@ struct Options {
   std::string seed = "0";
   std::string max_ops = "64";
   bool forbid_allocs = false;
+  bool spec_breaks = false;
   std::size_t keep_going = 1;
   std::optional<std::string> work;
   std::optional<std::string> spec_root;
@@ -521,7 +522,9 @@ int run_diff(const Options& o, const fs::path& gen, const std::string& snake, co
   const fs::path rec_b = work / "b.rec";
   static_cast<void>(
       run({da->string(), "--max-ops", o.max_ops, "--diff-judge", "--diff-record", o.seed, o.runs, rec_a.string()}));
-  static_cast<void>(run({db->string(), "--max-ops", o.max_ops, "--diff-record", o.seed, o.runs, rec_b.string()}));
+  std::vector<std::string> record_b{db->string(), "--max-ops", o.max_ops, "--diff-record", o.seed, o.runs, rec_b.string()};
+  if (o.spec_breaks) record_b.insert(record_b.begin() + 1, "--diff-judge");
+  static_cast<void>(run(record_b));
   const auto ra = parse_steps(read_text(rec_a));
   const auto rb = parse_steps(read_text(rec_b));
   const std::uint64_t runs = std::stoull(o.runs);
@@ -546,6 +549,7 @@ int run_diff(const Options& o, const fs::path& gen, const std::string& snake, co
   const std::size_t known_classes = seen_classes.size();
   std::vector<std::uint64_t> diverging;
   std::uint64_t skipped = 0;
+  std::uint64_t excused = 0;
   std::uint64_t shared = 0;
   std::uint64_t first_shared = 0;
   int shared_verdict = 0;
@@ -573,6 +577,10 @@ int run_diff(const Options& o, const fs::path& gen, const std::string& snake, co
       }
       continue;
     }
+    if (o.spec_breaks && ra[i].verdict == 0 && rb[i].verdict == 0) {
+      ++excused;
+      continue;
+    }
     const auto hit = std::find(seen_classes.begin(), seen_classes.end(), *cls);
     if (hit != seen_classes.end()) {
       if (hit < seen_classes.begin() + static_cast<std::ptrdiff_t>(known_classes)) ++skipped;
@@ -582,6 +590,10 @@ int run_diff(const Options& o, const fs::path& gen, const std::string& snake, co
     }
   }
   if (skipped > 0) std::printf("styx: %llu traces hit known divergence classes\n", static_cast<unsigned long long>(skipped));
+  if (excused > 0) {
+    std::printf("styx: %llu divergent traces skipped because the spec accepts both sides\n",
+                static_cast<unsigned long long>(excused));
+  }
   if (shared > 0) {
     const fs::path trace = work / "shared.trace";
     static_cast<void>(
@@ -623,8 +635,9 @@ int run_diff(const Options& o, const fs::path& gen, const std::string& snake, co
   if (diverging.empty()) {
     gate(4, "cross-impl differential", stop_failed ? 1 : 0);
     if (stop_failed) return kGateFailed;
-    std::printf("styx: %llu traces, %s and %s agree\n", static_cast<unsigned long long>(runs),
-                impl_a.filename().c_str(), impl_b.filename().c_str());
+    std::printf(excused > 0 ? "styx: %llu traces, no divergence between %s and %s that the spec rejects\n"
+                            : "styx: %llu traces, %s and %s agree\n",
+                static_cast<unsigned long long>(runs), impl_a.filename().c_str(), impl_b.filename().c_str());
     return 0;
   }
   gate(4, "cross-impl differential", 1);
@@ -933,7 +946,8 @@ int usage() {
                "                  [--runs N] [--fuzz-runs N] [--seed N] [--max-ops N] [--keep-going N] [--forbid-allocs]\n"
                "                  [--work DIR] [--spec-root DIR] [-D NAME[=VALUE]]... [-I DIR]...\n"
                "                  [--link FILE|FLAG]...\n"
-               "                  [--known DIR]... [--impl-b HDR [--type-b T] [--include-b DIR]... [--link-b FILE|FLAG]...]\n");
+               "                  [--known DIR]... [--impl-b HDR [--type-b T] [--include-b DIR]... [--link-b FILE|FLAG]...\n"
+               "                  [--spec-breaks]]\n");
   return kUsage;
 }
 
@@ -953,6 +967,10 @@ int main(int argc, char** argv) try {
     const std::string_view a = args[i];
     if (a == "--forbid-allocs") {
       o.forbid_allocs = true;
+      continue;
+    }
+    if (a == "--spec-breaks") {
+      o.spec_breaks = true;
       continue;
     }
     if (i + 1 >= args.size()) return usage();
