@@ -403,6 +403,21 @@ set_tests_properties(kit_parser_bare_lf_mutant PROPERTIES
   PASS_REGULAR_EXPRESSION "shrunk to 1 op\\(s\\).*Op.decode.*\n      input \"[^\n]*\".*<-- diverges")
 set_tests_properties(kit_parser_ctl_mutant PROPERTIES
   PASS_REGULAR_EXPRESSION "shrunk to 1 op\\(s\\).*\n      input \"[^\n]*\\\\x00[^\n]*\".*<-- diverges")
+set(STYX_DIFF_PICK check Pick.spec --spec-root ${PROJECT_SOURCE_DIR}/cpp/testdata/spec_breaks
+    --impl ${PROJECT_SOURCE_DIR}/cpp/testdata/spec_breaks/pick.hpp --type styx_test::PickLow
+    --impl-b ${PROJECT_SOURCE_DIR}/cpp/testdata/spec_breaks/pick.hpp --runs 2000 --max-ops 4)
+add_test(NAME m3_diff_both_allowed_diverges COMMAND styx ${STYX_DIFF_PICK} --type-b styx_test::PickHigh
+         --work ${CMAKE_BINARY_DIR}/m3/pick)
+set_tests_properties(m3_diff_both_allowed_diverges PROPERTIES
+  PASS_REGULAR_EXPRESSION "diverge on trace [0-9]+ \\(A matches the spec, B matches the spec\\)")
+add_test(NAME m3_diff_spec_breaks_skips_allowed COMMAND styx ${STYX_DIFF_PICK} --type-b styx_test::PickHigh --spec-breaks
+         --work ${CMAKE_BINARY_DIR}/m3/pick_breaks)
+set_tests_properties(m3_diff_spec_breaks_skips_allowed PROPERTIES
+  PASS_REGULAR_EXPRESSION "[1-9][0-9]* divergent traces skipped because the spec accepts both sides.*no divergence between pick.hpp and pick.hpp that the spec rejects")
+add_test(NAME m3_diff_spec_breaks_reports_break COMMAND styx ${STYX_DIFF_PICK} --type-b styx_test::PickBroken --spec-breaks
+         --work ${CMAKE_BINARY_DIR}/m3/pick_broken)
+set_tests_properties(m3_diff_spec_breaks_reports_break PROPERTIES
+  PASS_REGULAR_EXPRESSION "[1-9][0-9]* divergent traces skipped because the spec accepts both sides.*diverge on trace [0-9]+ \\(A matches the spec, B breaks the spec\\)")
 foreach(kind IN ITEMS parser machine)
   set(dir ${CMAKE_BINARY_DIR}/kit/new_${kind})
   add_test(NAME kit_new_${kind}_checks COMMAND sh -c
@@ -414,6 +429,7 @@ set_tests_properties(m3_check_prng m3_check_prng_mutant_shrinks m3_check_ub_muta
   m4_check_mutant_shrinks m5_check_prng m5_check_libfuzzer m5_check_mutant_shrinks m5_check_hardening_mutant_shrinks m5_out_of_tree_check m5_out_of_tree_link_check
   m5_out_of_tree_mutant_shrinks m6_allocator_hybrid_forbid_allocs m6_allocator_overlap_mutant m6_allocator_invariant_mutant m6_allocator_heap_mutant
   kit_parser_check kit_parser_bare_lf_mutant kit_parser_ctl_mutant kit_new_parser_checks kit_new_machine_checks
+  m3_diff_both_allowed_diverges m3_diff_spec_breaks_skips_allowed m3_diff_spec_breaks_reports_break
   PROPERTIES TIMEOUT 600)
 
 if(STYX_UPSTREAM)
