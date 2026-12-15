@@ -472,6 +472,9 @@ unsafe def generate (specName : Name) (outDir : System.FilePath) : MetaM Unit :=
     throwError "styx-codegen: `{specName}` is neither a Styx.StateMachineSpec nor a Styx.RelationalSpec"
   let a := specTy.getAppArgs
   let (configTy, opTy, responseTy, observableTy, initErrTy) := (a[0]!, a[2]!, a[3]!, a[4]!, a[5]!)
+  let stateTy := a[1]!
+  let hasEq := (← Meta.synthInstance? (← mkAppM ``BEq #[stateTy])).isSome
+  let hasHash := (← Meta.synthInstance? (← mkAppM ``Hashable #[stateTy])).isSome
   let specPrefix := specName.getPrefix
   let base ← lastName specPrefix
   let file := snake base
@@ -561,11 +564,13 @@ unsafe def generate (specName : Name) (outDir : System.FilePath) : MetaM Unit :=
     let traces := "  failures += styx::check_traces(kVectors, kTraces, [](std::span<const std::uint8_t> bytes) { return run_bytes<T>(bytes); });\n"
     tables := s!"inline constexpr std::array<std::uint8_t, {blob.size}> kVectors\{\{\n{blobLit blob}}};\n\n" ++ tables
     let relFlag := if isRelational then "true" else "false"
+    let eqFlag := if hasEq then "true" else "false"
+    let hashFlag := if hasHash then "true" else "false"
     let harness :=
       s!"#pragma once\n\n#include \"{file}_contract.hpp\"\n\n{runtime}\nnamespace styx \{\n\n{codecs}}\n\n" ++
       s!"namespace {ns} \{\n\n" ++
       "struct Trace {\n  spec::Config config{};\n  std::vector<spec::Op> ops;\n};\n\n" ++
-      s!"struct Harness \{\n  using Config = spec::Config;\n  using Op = spec::Op;\n  using Response = spec::Response;\n  using Observable = spec::Observable;\n  using InitError = spec::InitError;\n  static constexpr bool relational = {relFlag};\n  static constexpr std::string_view name = \"{file}\";\n};\n\n" ++
+      s!"struct Harness \{\n  using Config = spec::Config;\n  using Op = spec::Op;\n  using Response = spec::Response;\n  using Observable = spec::Observable;\n  using InitError = spec::InitError;\n  static constexpr bool relational = {relFlag};\n  static constexpr bool state_has_beq = {eqFlag};\n  static constexpr bool state_has_hashable = {hashFlag};\n  static constexpr std::string_view name = \"{file}\";\n};\n\n" ++
       "[[nodiscard]] inline std::optional<Trace> decode_trace(std::span<const std::uint8_t> bytes) {\n  styx::ByteCursor in(bytes);\n  auto config = styx::Codec<spec::Config>::decode(in);\n  if (!config) return std::nullopt;\n  Trace trace{*config, {}};\n  while (!in.at_end()) {\n    auto op = styx::Codec<spec::Op>::decode(in);\n    if (!op) return std::nullopt;\n    trace.ops.push_back(*op);\n  }\n  return trace;\n}\n\n" ++
       "template <Implementation T>\n[[nodiscard]] std::vector<std::uint8_t> execute_trace(const Trace& trace) {\n  std::vector<std::uint8_t> out;\n  auto created = T::create(trace.config);\n  if (!created) {\n    out.push_back(1);\n    styx::Codec<spec::InitError>::encode(out, created.error());\n    return out;\n  }\n  out.push_back(0);\n  T& machine = *created;\n  styx::Codec<spec::Observable>::encode(out, std::as_const(machine).observe());\n  for (const auto& op : trace.ops) {\n    styx::Codec<spec::Response>::encode(out, machine.step(op));\n    styx::Codec<spec::Observable>::encode(out, std::as_const(machine).observe());\n  }\n  return out;\n}\n\n" ++
       "template <Implementation T>\n[[nodiscard]] std::optional<std::vector<std::uint8_t>> run_bytes(std::span<const std::uint8_t> bytes) {\n  auto trace = decode_trace(bytes);\n  if (!trace) return std::nullopt;\n  return execute_trace<T>(*trace);\n}\n\n" ++

@@ -1,4 +1,5 @@
 import Styx
+import Styx.Audit
 
 namespace StyxTest.Explain
 
@@ -82,6 +83,150 @@ def spscUnknownExplain : String :=
   explainHistory Upstream.SpscQueue.spec (encodeHistory h) 0
 
 #guard containsSub spscUnknownExplain "verdict: unknown (step budget 0 exhausted)"
+#guard containsSub spscUnknownExplain "memoization: enabled (0 distinct (pos, state) state(s) visited)"
+#guard containsSub spscUnknownExplain "deepest valid prefix (0/1 op(s)): (empty)"
+#guard containsSub spscUnknownExplain "spec observe after prefix: { size := 0, empty := true, capacity := 2 }"
+
+def spscUnknownPrefixExplain : String :=
+  let h : History Upstream.SpscQueue.Config Upstream.SpscQueue.Op Upstream.SpscQueue.Reply
+      Upstream.SpscQueue.Observable Unit :=
+    { config := { capacity := 2 }
+      outcome := .started { size := 0, empty := true, capacity := 2 }
+        #[ #[ { invTs := 0, retTs := 5, op := .tryPush 11, resp := .accepted true }
+            , { invTs := 6, retTs := 10, op := .tryPush 22, resp := .accepted true } ] ]
+        { size := 2, empty := false, capacity := 2 } }
+  explainHistory Upstream.SpscQueue.spec (encodeHistory h) 1
+
+#guard containsSub spscUnknownPrefixExplain "verdict: unknown (step budget 1 exhausted)"
+#guard containsSub spscUnknownPrefixExplain "memoization: enabled (1 distinct (pos, state) state(s) visited)"
+#guard containsSub spscUnknownPrefixExplain "deepest valid prefix (1/2 op(s)): T0#0"
+#guard containsSub spscUnknownPrefixExplain "spec observe after prefix: { size := 1, empty := false, capacity := 2 }"
+
+structure NoEqState where
+  v : Int64
+
+structure RegCfg where
+  initVal : Int64
+  deriving Repr, BEq, WireCodec
+
+inductive RegOp where
+  | put (v : Int64)
+  | get
+  deriving Repr, BEq, WireCodec
+
+structure RegObs where
+  val : Int64
+  deriving Repr, BEq, WireCodec
+
+def noEqExplainSpec : StateMachineSpec RegCfg NoEqState RegOp Int64 RegObs Unit where
+  init c := .ok { v := c.initVal }
+  step s op := match op with
+    | .put x => ({ v := x }, 0)
+    | .get => (s, s.v)
+  observe s := { val := s.v }
+  Invariant _ := True
+  inv_init _ _ _ := trivial
+  inv_step _ _ _ := trivial
+  init_ok := ⟨{ initVal := 0 }, { v := 0 }, rfl⟩
+
+structure EqOnlyState where
+  v : Int64
+  deriving BEq
+
+def eqOnlyExplainSpec : StateMachineSpec RegCfg EqOnlyState RegOp Int64 RegObs Unit where
+  init c := .ok { v := c.initVal }
+  step s op := match op with
+    | .put x => ({ v := x }, 0)
+    | .get => (s, s.v)
+  observe s := { val := s.v }
+  Invariant _ := True
+  inv_init _ _ _ := trivial
+  inv_step _ _ _ := trivial
+  init_ok := ⟨{ initVal := 0 }, { v := 0 }, rfl⟩
+
+def regUnknownHist : History RegCfg RegOp Int64 RegObs Unit :=
+  { config := { initVal := 0 }
+    outcome := .started { val := 0 }
+      #[ #[ { invTs := 0, retTs := 10, op := .put 7, resp := 0 } ]
+       , #[ { invTs := 0, retTs := 10, op := .put 9, resp := 0 } ] ]
+      { val := 9 } }
+
+def noEqUnknownExplain : String :=
+  explainHistory noEqExplainSpec (encodeHistory regUnknownHist) 1
+
+#guard containsSub noEqUnknownExplain "verdict: unknown (step budget 1 exhausted)"
+#guard containsSub noEqUnknownExplain "memoization: DISABLED (State lacks BEq; linearizability search is unmemoized — add deriving BEq, Hashable to State)"
+#guard containsSub noEqUnknownExplain "deepest valid prefix (1/2 op(s)): T0#0"
+#guard containsSub noEqUnknownExplain "spec observe after prefix: { val := 7 }"
+
+def eqOnlyUnknownExplain : String :=
+  explainHistory eqOnlyExplainSpec (encodeHistory regUnknownHist) 1
+
+#guard containsSub eqOnlyUnknownExplain "verdict: unknown (step budget 1 exhausted)"
+#guard containsSub eqOnlyUnknownExplain "memoization: WEAK HASH (State has BEq but lacks Hashable — falling back to observe() hash; add deriving Hashable to State) (1 distinct (pos, state) state(s) visited)"
+#guard containsSub eqOnlyUnknownExplain "deepest valid prefix (1/2 op(s)): T0#0"
+#guard containsSub eqOnlyUnknownExplain "spec observe after prefix: { val := 7 }"
+
+structure HashOnlyState where
+  v : Int64
+  deriving Hashable
+
+def hashOnlyExplainSpec : StateMachineSpec RegCfg HashOnlyState RegOp Int64 RegObs Unit where
+  init c := .ok { v := c.initVal }
+  step s op := match op with
+    | .put x => ({ v := x }, 0)
+    | .get => (s, s.v)
+  observe s := { val := s.v }
+  Invariant _ := True
+  inv_init _ _ _ := trivial
+  inv_step _ _ _ := trivial
+  init_ok := ⟨{ initVal := 0 }, { v := 0 }, rfl⟩
+
+def hashOnlyUnknownExplain : String :=
+  explainHistory hashOnlyExplainSpec (encodeHistory regUnknownHist) 1
+
+#guard containsSub hashOnlyUnknownExplain "verdict: unknown (step budget 1 exhausted)"
+#guard containsSub hashOnlyUnknownExplain "memoization: DISABLED (State lacks BEq; linearizability search is unmemoized — add deriving BEq to State)"
+#guard containsSub hashOnlyUnknownExplain "deepest valid prefix (1/2 op(s)): T0#0"
+#guard containsSub hashOnlyUnknownExplain "spec observe after prefix: { val := 7 }"
+
+def noEqRelExplainSpec : RelationalSpec RegCfg NoEqState RegOp Int64 RegObs Unit where
+  init c := .ok { v := c.initVal }
+  check s op resp := match op with
+    | .put x => if resp == 0 then some { v := x } else none
+    | .get => if resp == s.v then some s else none
+  observe s := { val := s.v }
+  Invariant _ := True
+  inv_init _ _ _ := trivial
+  inv_check _ _ _ _ _ _ := trivial
+  init_ok := ⟨{ initVal := 0 }, { v := 0 }, rfl⟩
+
+def eqOnlyRelExplainSpec : RelationalSpec RegCfg EqOnlyState RegOp Int64 RegObs Unit where
+  init c := .ok { v := c.initVal }
+  check s op resp := match op with
+    | .put x => if resp == 0 then some { v := x } else none
+    | .get => if resp == s.v then some s else none
+  observe s := { val := s.v }
+  Invariant _ := True
+  inv_init _ _ _ := trivial
+  inv_check _ _ _ _ _ _ := trivial
+  init_ok := ⟨{ initVal := 0 }, { v := 0 }, rfl⟩
+
+def noEqRelUnknownExplain : String :=
+  explainHistoryRelational noEqRelExplainSpec (encodeHistory regUnknownHist) 1
+
+#guard containsSub noEqRelUnknownExplain "verdict: unknown (step budget 1 exhausted)"
+#guard containsSub noEqRelUnknownExplain "memoization: DISABLED (State lacks BEq; linearizability search is unmemoized — add deriving BEq, Hashable to State)"
+#guard containsSub noEqRelUnknownExplain "deepest valid prefix (1/2 op(s)): T0#0"
+#guard containsSub noEqRelUnknownExplain "spec observe after prefix: { val := 7 }"
+
+def eqOnlyRelUnknownExplain : String :=
+  explainHistoryRelational eqOnlyRelExplainSpec (encodeHistory regUnknownHist) 1
+
+#guard containsSub eqOnlyRelUnknownExplain "verdict: unknown (step budget 1 exhausted)"
+#guard containsSub eqOnlyRelUnknownExplain "memoization: WEAK HASH (State has BEq but lacks Hashable — falling back to observe() hash; add deriving Hashable to State) (1 distinct (pos, state) state(s) visited)"
+#guard containsSub eqOnlyRelUnknownExplain "deepest valid prefix (1/2 op(s)): T0#0"
+#guard containsSub eqOnlyRelUnknownExplain "spec observe after prefix: { val := 7 }"
 
 def malformedBarExplain : String :=
   let h : History RingBuffer.Config RingBuffer.Op (Except RingBuffer.RingBufferError Int64)
@@ -179,5 +324,8 @@ def specInputHistoryExplain : String :=
 #guard containsSub specInputHistoryExplain "<-- blocks linearization"
 
 #guard containsSub (explainHistory RingBuffer.spec [] 100) "cannot decode history"
+
+#styx_audit Styx.Explain.explainHistory
+#styx_audit Styx.Explain.explainHistoryRelational
 
 end StyxTest.Explain

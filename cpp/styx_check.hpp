@@ -53,6 +53,8 @@ inline constexpr int kMismatch = 1;
 inline constexpr int kOracleError = 2;
 inline constexpr int kInvariantFailed = 4;
 inline constexpr int kAllocForbidden = 5;
+inline constexpr int kDeadlock = 6;
+inline constexpr int kUnknown = 7;
 inline constexpr int kCrash = 79;
 inline constexpr int kOracleCrash = 80;
 inline constexpr int kUsage = 64;
@@ -159,7 +161,9 @@ template <class Impl>
     case kMismatch: return "divergence";
     case kInvariantFailed: return "white-box invariant violation";
     case kAllocForbidden: return "forbidden hot-path allocation";
+    case kDeadlock: return "deadlock or hang";
     case kOracleError: return "oracle error";
+    case kUnknown: return "linearizability step budget exhausted";
     case kOracleCrash: return "Lean oracle crash";
     case 76: return "data race";
     default: return "failure";
@@ -455,7 +459,7 @@ struct Verdict {
 };
 
 inline Bytes g_current;
-inline std::string g_artifact = "styx-failure.trace";
+inline std::string g_artifact;
 
 inline void write_file(const std::string& path, const Bytes& bytes) {
   std::ofstream out(path, std::ios::binary | std::ios::trunc);
@@ -522,9 +526,10 @@ inline void on_terminate() {
       std::rethrow_exception(ep);
     } catch (const std::exception& e) {
       int status = 0;
-      char* name = abi::__cxa_demangle(typeid(e).name(), nullptr, nullptr, &status);
-      std::fprintf(stderr, "styx: implementation threw %s: %s\n", status == 0 ? name : typeid(e).name(), e.what());
-      std::free(name);
+      const std::unique_ptr<char, decltype(&std::free)> name(
+          abi::__cxa_demangle(typeid(e).name(), nullptr, nullptr, &status), &std::free);
+      std::fprintf(stderr, "styx: implementation threw %s: %s\n", status == 0 && name != nullptr ? name.get() : typeid(e).name(),
+                   e.what());
     } catch (...) {
       std::fprintf(stderr, "styx: implementation threw a non-std exception\n");
     }
@@ -764,8 +769,19 @@ class Shrinker {
     Bytes bytes;
     append(bytes, value);
     for (std::size_t i = 0; i < bytes.size(); ++i) {
+      if (bytes[i] == 0) continue;
       std::uint32_t lo = 0;
       std::uint32_t hi = bytes[i];
+      {
+        Bytes cand = bytes;
+        cand[i] = 0;
+        const auto decoded = decode_all<T>(cand);
+        if (decoded && Ranges<T>::ok(*decoded) && rebuild(*decoded)) {
+          bytes = cand;
+          continue;
+        }
+        lo = 1;
+      }
       while (lo < hi) {
         const std::uint32_t mid = lo + (hi - lo) / 2;
         Bytes cand = bytes;
@@ -891,7 +907,8 @@ int shrink_and_report(const Bytes& original, const std::string& out_path) {
   return code;
 }
 
-[[nodiscard]] inline std::optional<std::uint64_t> parse_u64(std::string_view s) {
+[[nodiscard]] inline std::optional<std::uint64_t> parse_u64(std::string_view sv) {
+  const std::string s(sv);
   std::uint64_t v = 0;
   const auto* end = s.data() + s.size();
   const auto [ptr, ec] = std::from_chars(s.data(), end, v);
@@ -996,10 +1013,10 @@ template <class H, class Impl, class OnStep>
 [[nodiscard]] inline Bytes steps_record(const std::vector<DiffKey>& steps, int verdict) {
   Bytes buf{static_cast<std::uint8_t>(verdict)};
   const auto n = static_cast<std::uint32_t>(steps.size());
-  for (int b = 0; b < 4; ++b) buf.push_back(static_cast<std::uint8_t>(n >> (b * 8)));
+  for (unsigned b = 0; b < 4U; ++b) buf.push_back(static_cast<std::uint8_t>(n >> (b * 8U)));
   for (const DiffKey& k : steps) {
-    for (int b = 0; b < 8; ++b) buf.push_back(static_cast<std::uint8_t>(k.full >> (b * 8)));
-    for (int b = 0; b < 8; ++b) buf.push_back(static_cast<std::uint8_t>(k.shape >> (b * 8)));
+    for (unsigned b = 0; b < 8U; ++b) buf.push_back(static_cast<std::uint8_t>(k.full >> (b * 8U)));
+    for (unsigned b = 0; b < 8U; ++b) buf.push_back(static_cast<std::uint8_t>(k.shape >> (b * 8U)));
   }
   return buf;
 }
@@ -1046,16 +1063,15 @@ template <class H, class Impl>
 int diff_record(std::uint64_t seed, std::uint64_t runs, std::uint64_t max_ops, bool with_verdict, const std::string& out) {
   install_alloc_hook_once();
   SplitMix64 rng(seed);
-  std::FILE* f = std::fopen(out.c_str(), "wb");
-  if (f == nullptr) return kUsage;
+  std::ofstream f(out, std::ios::binary | std::ios::trunc);
+  if (!f) return kUsage;
   for (std::uint64_t i = 0; i < runs; ++i) {
     const Trace<H> trace = arbitrary_trace<H>(rng, static_cast<std::size_t>(max_ops));
     const std::vector<DiffKey> steps = diff_steps<H, Impl>(trace, [](const std::vector<DiffKey>&) {});
     const Bytes rec = steps_record(steps, with_verdict ? judge<H, Impl>(trace).code : kPass);
-    std::fwrite(rec.data(), 1, rec.size(), f);
-    std::fflush(f);
+    f.write(reinterpret_cast<const char*>(rec.data()), static_cast<std::streamsize>(rec.size()));
+    f.flush();
   }
-  std::fclose(f);
   return kPass;
 }
 
@@ -1156,12 +1172,20 @@ namespace styx::check {
 
 template <class H, class Impl>
 int main(int argc, char** argv) {
+  g_artifact = "styx-failure.trace";
   std::vector<std::string_view> args(argv + 1, argv + argc);
   std::uint64_t seed = 0;
   std::uint64_t runs = 10000;
   std::uint64_t max_ops = 64;
   std::uint64_t threads = 1;
   std::uint64_t linearize_steps = 200000;
+  std::uint64_t deadlock_timeout_ms = 500;
+  bool deadlock_timeout_set = false;
+  SchedPolicy sched_policy = SchedPolicy::Portfolio;
+  bool sched_set = false;
+  std::uint8_t pct_depth = 3U;
+  bool pct_depth_set = false;
+  bool hang_check_only = false;
   std::uint64_t retries = 1;
   std::optional<std::string> replay_path;
   std::optional<std::string> shrink_path;
@@ -1182,6 +1206,10 @@ int main(int argc, char** argv) {
     const bool has_value = i + 1 < args.size();
     if (a == "--diff-judge") {
       diff_judge = true;
+      continue;
+    }
+    if (a == "--hang-check-only") {
+      hang_check_only = true;
       continue;
     }
     if ((a == "--diff-key" || a == "--diff-shrink") && i + 2 < args.size()) {
@@ -1222,10 +1250,27 @@ int main(int argc, char** argv) {
       shrink_workload_path = std::string(args[++i]);
     } else if (a == "--history-out" && has_value) {
       history_out = std::string(args[++i]);
+    } else if (a == "--sched" && has_value) {
+      const std::string_view sv = args[++i];
+      if (sv == "portfolio") {
+        sched_policy = SchedPolicy::Portfolio;
+      } else if (sv == "pct") {
+        sched_policy = SchedPolicy::Pct;
+      } else if (sv == "contention") {
+        sched_policy = SchedPolicy::Contention;
+      } else {
+        return kUsage;
+      }
+      sched_set = true;
+    } else if (a == "--pct-depth" && has_value) {
+      const auto v = parse_u64(args[++i]);
+      if (!v || *v > 16U) return kUsage;
+      pct_depth = static_cast<std::uint8_t>(*v);
+      pct_depth_set = true;
     } else if (a == "--artifact" && has_value) {
       g_artifact = std::string(args[++i]);
     } else if ((a == "--seed" || a == "--runs" || a == "--max-ops" || a == "--threads" || a == "--linearize-steps" ||
-                a == "--retries") &&
+                a == "--retries" || a == "--deadlock-timeout") &&
                has_value) {
       const auto v = parse_u64(args[++i]);
       if (!v) return kUsage;
@@ -1234,11 +1279,17 @@ int main(int argc, char** argv) {
       else if (a == "--max-ops") max_ops = *v;
       else if (a == "--threads") threads = *v;
       else if (a == "--linearize-steps") linearize_steps = *v;
-      else retries = *v;
+      else if (a == "--deadlock-timeout") {
+        if (*v < 1) return kUsage;
+        deadlock_timeout_ms = *v;
+        deadlock_timeout_set = true;
+      } else retries = *v;
     } else {
       std::fprintf(stderr, "usage: [--seed N] [--runs N] [--max-ops N] [--threads N] [--linearize-steps N]\n"
-                           "       [--artifact FILE] [--history-out FILE] [--replay-trace FILE [--impl-transcript OUT]]\n"
-                           "       [--shrink FILE] [--replay-history FILE] [--replay-workload FILE [--retries N]]\n"
+                           "       [--deadlock-timeout MS] [--sched portfolio|pct|contention] [--pct-depth N]\n"
+                           "       [--artifact FILE] [--history-out FILE]\n"
+                           "       [--replay-trace FILE [--impl-transcript OUT]] [--shrink FILE]\n"
+                           "       [--replay-history FILE] [--replay-workload FILE [--retries N]]\n"
                            "       [--shrink-workload FILE]\n");
       return kUsage;
     }
@@ -1252,28 +1303,40 @@ int main(int argc, char** argv) {
   if (diff_mode == 3) return diff_key_file<H, Impl>(diff_trace, diff_file);
   if (diff_mode == 4) return diff_shrink<H, Impl>(diff_trace, diff_other, diff_file);
   if (diff_mode == 2) return diff_dump<H>(diff_p0, diff_p1, max_ops, diff_file);
-  if (threads == 0 || threads > 64) return kUsage;
+  if (threads == 0 || threads > 64 || deadlock_timeout_ms == 0) return kUsage;
   if (replay_history_path) {
     g_artifact.clear();
     return replay_history_file<H, Impl>(*replay_history_path, linearize_steps);
   }
   if (replay_workload_path) {
+    if (sched_set || pct_depth_set) {
+      std::fprintf(stderr, "styx: --sched/--pct-depth cannot be combined with --replay-workload\n");
+      return kUsage;
+    }
     g_artifact.clear();
     return replay_workload_file<H, Impl>(*replay_workload_path, static_cast<std::size_t>(threads),
-                                         static_cast<std::size_t>(retries), linearize_steps, history_out);
+                                         static_cast<std::size_t>(retries), linearize_steps, deadlock_timeout_ms,
+                                         history_out, hang_check_only);
   }
   if (shrink_workload_path) {
     g_artifact.clear();
-    return shrink_workload_and_report<H, Impl>(*shrink_workload_path, history_out,
-                                               static_cast<std::size_t>(std::max<std::uint64_t>(2, threads)),
-                                               linearize_steps);
+    return shrink_workload_and_report<H, Impl>(*shrink_workload_path, history_out, static_cast<std::size_t>(threads),
+                                               linearize_steps, deadlock_timeout_ms, sched_policy, pct_depth);
   }
   if (threads > 1) {
     if (replay_path || shrink_path || transcript_path) return kUsage;
     const std::string work_path = g_artifact;
     g_artifact.clear();
     return run_concurrent_check<H, Impl>(seed, runs, max_ops, static_cast<std::size_t>(threads), linearize_steps,
-                                         work_path, history_out);
+                                         deadlock_timeout_ms, sched_policy, pct_depth, work_path, history_out);
+  }
+  if (deadlock_timeout_set) {
+    std::fprintf(stderr, "styx: --deadlock-timeout requires --threads > 1\n");
+    return kUsage;
+  }
+  if (sched_set || pct_depth_set) {
+    std::fprintf(stderr, "styx: %s requires --threads > 1\n", sched_set ? "--sched" : "--pct-depth");
+    return kUsage;
   }
   if (replay_path) g_artifact.clear();
   if (replay_path && transcript_path) return write_transcript<H, Impl>(*replay_path, *transcript_path);

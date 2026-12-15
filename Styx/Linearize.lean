@@ -62,10 +62,21 @@ inductive FailureDetail (Op Response Observable InitErr : Type) where
   | quiescentObserveMismatch (witness : Array OpRef) (expectedObs : Observable) (actualObs : Observable)
   deriving BEq
 
+structure UnknownDetail (Observable : Type) where
+  maxSteps      : Nat
+  stepsExecuted : Nat
+  statesVisited : Nat
+  totalOps      : Nat
+  hasStateEq    : Bool
+  hasStateHash  : Bool
+  bestPrefix    : Array OpRef
+  obsAtPrefix   : Observable
+  deriving BEq
+
 inductive Verdict (Op Response Observable InitErr : Type) where
   | linearizable (witness : Array OpRef)
   | nonLinearizable (detail : FailureDetail Op Response Observable InitErr)
-  | unknown
+  | unknown (detail : UnknownDetail Observable)
   | malformedHistory (reason : String)
   deriving BEq
 
@@ -218,85 +229,103 @@ def searchWgl {State Op Response Observable InitErr : Type}
     let mut stack : Array (SearchFrame State) := #[]
     let mut nextTid : Nat := 0
     let mut visited : Std.HashMap UInt64 (Array (Array Nat × State)) := {}
+    let mut statesVisited : Nat := 0
     let mut hasBest := false
     let mut bestPrefix : Array OpRef := #[]
     let mut bestObs : Observable := observe s0
     let mut bestPos : Array Nat := pos
     let mut bestState : State := s0
     let mut bestQuiescent : Option (Array OpRef × Observable) := none
+    let mut stepsExecuted : Nat := 0
     for _ in [0:maxSteps] do
-      if prefixOps.size == total then
-        let curObs := observe curState
-        if encode curObs == finalObsBytes then
-          return .linearizable prefixOps
-        if bestQuiescent.isNone then
-          bestQuiescent := some (prefixOps, curObs)
+      stepsExecuted := stepsExecuted + 1
+      let mut advanced := false
+      if nextTid < nThreads then
+        let some minRet := minRemainingRet threads pos | return .malformedHistory "no remaining op"
+        for t in [nextTid:nThreads] do
+          let p := pos.getD t 0
+          if let some ops := threads[t]? then
+            if let some e := ops[p]? then
+              if e.invTs ≤ minRet then
+                match tryStep curState e.op e.resp with
+                | none => pure ()
+                | some nextState =>
+                  let pos' := pos.set! t (p + 1)
+                  let mut seen := false
+                  match eqOpt with
+                  | none => pure ()
+                  | some eqFn =>
+                    let key := mixHash (hashPos pos') (hashFn nextState)
+                    match visited.get? key with
+                    | some bucket =>
+                      if bucketContains eqFn bucket pos' nextState then
+                        seen := true
+                      else
+                        visited := visited.alter key fun opt => some ((opt.getD #[]).push (pos', nextState))
+                        statesVisited := statesVisited + 1
+                    | none =>
+                      visited := visited.insert key #[(pos', nextState)]
+                      statesVisited := statesVisited + 1
+                  if !seen then
+                    let nextPrefix := prefixOps.push { tid := t, seq := p }
+                    if nextPrefix.size == total then
+                      let curObs := observe nextState
+                      if encode curObs == finalObsBytes then
+                        return .linearizable nextPrefix
+                      if bestQuiescent.isNone then
+                        bestQuiescent := some (nextPrefix, curObs)
+                      if !hasBest || nextPrefix.size > bestPrefix.size then
+                        hasBest := true
+                        bestPrefix := nextPrefix
+                        bestObs := curObs
+                        bestPos := pos'
+                        bestState := nextState
+                    else
+                      stack := stack.push { chosenTid := t, resumeTid := t + 1, prevState := curState }
+                      pos := pos'
+                      curState := nextState
+                      prefixOps := nextPrefix
+                      nextTid := 0
+                      advanced := true
+                      break
+      if !advanced then
+        if !hasBest || prefixOps.size > bestPrefix.size then
+          hasBest := true
+          bestPrefix := prefixOps
+          bestObs := observe curState
+          bestPos := pos
+          bestState := curState
         match stack.back? with
         | none =>
-          let (w, expObs) := bestQuiescent.getD (prefixOps, curObs)
-          return .nonLinearizable (.quiescentObserveMismatch w expObs finalObs)
+          match bestQuiescent with
+          | some (w, expObs) =>
+            return .nonLinearizable (.quiescentObserveMismatch w expObs finalObs)
+          | none =>
+            let ready := collectReadyFailures expectedOf threads bestPos bestState
+            return .nonLinearizable (.stuckAtFrontier bestPrefix bestObs ready)
         | some f =>
           stack := stack.pop
           pos := pos.set! f.chosenTid (pos.getD f.chosenTid 0 - 1)
           curState := f.prevState
           prefixOps := prefixOps.pop
           nextTid := f.resumeTid
-      else
-        let mut advanced := false
-        if nextTid < nThreads then
-          let some minRet := minRemainingRet threads pos | return .malformedHistory "no remaining op"
-          for t in [nextTid:nThreads] do
-            let p := pos.getD t 0
-            if let some ops := threads[t]? then
-              if let some e := ops[p]? then
-                if e.invTs ≤ minRet then
-                  match tryStep curState e.op e.resp with
-                  | none => pure ()
-                  | some nextState =>
-                    let pos' := pos.set! t (p + 1)
-                    let mut seen := false
-                    match eqOpt with
-                    | none => pure ()
-                    | some eqFn =>
-                      let key := mixHash (hashPos pos') (hashFn nextState)
-                      match visited.get? key with
-                      | some bucket =>
-                        if bucketContains eqFn bucket pos' nextState then
-                          seen := true
-                        else
-                          visited := visited.alter key fun opt => some ((opt.getD #[]).push (pos', nextState))
-                      | none =>
-                        visited := visited.insert key #[(pos', nextState)]
-                    if !seen then
-                      stack := stack.push { chosenTid := t, resumeTid := t + 1, prevState := curState }
-                      pos := pos'
-                      curState := nextState
-                      prefixOps := prefixOps.push { tid := t, seq := p }
-                      nextTid := 0
-                      advanced := true
-                      break
-        if !advanced then
-          if !hasBest || prefixOps.size > bestPrefix.size then
-            hasBest := true
-            bestPrefix := prefixOps
-            bestObs := observe curState
-            bestPos := pos
-            bestState := curState
-          match stack.back? with
-          | none =>
-            match bestQuiescent with
-            | some (w, expObs) =>
-              return .nonLinearizable (.quiescentObserveMismatch w expObs finalObs)
-            | none =>
-              let ready := collectReadyFailures expectedOf threads bestPos bestState
-              return .nonLinearizable (.stuckAtFrontier bestPrefix bestObs ready)
-          | some f =>
-            stack := stack.pop
-            pos := pos.set! f.chosenTid (pos.getD f.chosenTid 0 - 1)
-            curState := f.prevState
-            prefixOps := prefixOps.pop
-            nextTid := f.resumeTid
-    return .unknown
+    if !hasBest || prefixOps.size > bestPrefix.size then
+      bestPrefix := prefixOps
+      bestObs := observe curState
+    if let some (w, expObs) := bestQuiescent then
+      if w.size >= bestPrefix.size then
+        bestPrefix := w
+        bestObs := expObs
+    return .unknown {
+      maxSteps
+      stepsExecuted
+      statesVisited
+      totalOps := total
+      hasStateEq := eqOpt.isSome
+      hasStateHash := (StateHash?.hash? (State := State)).isSome
+      bestPrefix
+      obsAtPrefix := bestObs
+    }
 
 def checkHistoryCore {Config State Op Response Observable InitErr : Type}
     [WireCodec Observable] [WireCodec InitErr] [StateEq? State] [StateHash? State]
@@ -333,7 +362,7 @@ def checkHistoryCore {Config State Op Response Observable InitErr : Type}
             if validWitness init tryStep observe hist w then .linearizable w
             else .malformedHistory "internal witness check failed"
           | .nonLinearizable d => .nonLinearizable d
-          | .unknown => .unknown
+          | .unknown detail => .unknown detail
           | .malformedHistory r => .malformedHistory r
 
 theorem checkHistoryCore_sound {Config State Op Response Observable InitErr : Type}
@@ -828,12 +857,44 @@ def decodeFailureDetail {Op Response Observable InitErr : Type}
     return (.quiescentObserveMismatch witness expectedObs actualObs, r3)
   | _ => .error "invalid failure detail tag"
 
+def encodeUnknownDetail {Observable : Type} [WireCodec Observable]
+    (d : UnknownDetail Observable) : List UInt8 :=
+  encode (UInt64.ofNat d.maxSteps) ++
+    encode (UInt64.ofNat d.stepsExecuted) ++
+    encode (UInt64.ofNat d.statesVisited) ++
+    encode (UInt64.ofNat d.totalOps) ++
+    encode d.hasStateEq ++
+    encode d.hasStateHash ++
+    encodeOpRefs d.bestPrefix ++
+    encode d.obsAtPrefix
+
+def decodeUnknownDetail {Observable : Type} [WireCodec Observable]
+    (bs : List UInt8) : Except String (UnknownDetail Observable × List UInt8) := do
+  let (maxSteps, r1) ← decode (α := UInt64) bs
+  let (stepsExecuted, r2) ← decode (α := UInt64) r1
+  let (statesVisited, r3) ← decode (α := UInt64) r2
+  let (totalOps, r4) ← decode (α := UInt64) r3
+  let (hasStateEq, r5) ← decode (α := Bool) r4
+  let (hasStateHash, r6) ← decode (α := Bool) r5
+  let (bestPrefix, r7) ← decodeOpRefs r6
+  let (obsAtPrefix, r8) ← decode (α := Observable) r7
+  return ({
+    maxSteps := maxSteps.toNat
+    stepsExecuted := stepsExecuted.toNat
+    statesVisited := statesVisited.toNat
+    totalOps := totalOps.toNat
+    hasStateEq
+    hasStateHash
+    bestPrefix
+    obsAtPrefix
+  }, r8)
+
 def encodeVerdict {Op Response Observable InitErr : Type}
     [WireCodec Op] [WireCodec Response] [WireCodec Observable] [WireCodec InitErr] :
     Verdict Op Response Observable InitErr → List UInt8
   | .linearizable witness => 0 :: encodeOpRefs witness
   | .nonLinearizable detail => 1 :: encodeFailureDetail detail
-  | .unknown => [2]
+  | .unknown detail => 2 :: encodeUnknownDetail detail
   | .malformedHistory reason => 3 :: encode reason
 
 def decodeVerdict {Op Response Observable InitErr : Type}
@@ -848,7 +909,10 @@ def decodeVerdict {Op Response Observable InitErr : Type}
       (Observable := Observable) (InitErr := InitErr) bs
     if !tail.isEmpty then .error "trailing bytes in failure verdict"
     else .ok (.nonLinearizable detail)
-  | [2] => .ok .unknown
+  | 2 :: bs => do
+    let (detail, tail) ← decodeUnknownDetail (Observable := Observable) bs
+    if !tail.isEmpty then .error "trailing bytes in unknown verdict"
+    else .ok (.unknown detail)
   | 3 :: bs => do
     let (reason, tail) ← decode (α := String) bs
     if !tail.isEmpty then .error "trailing bytes in malformed verdict"
@@ -858,6 +922,13 @@ def decodeVerdict {Op Response Observable InitErr : Type}
 def opRefsBounded (refs : Array OpRef) : Prop :=
   refs.size < UInt32.size ∧ ∀ r ∈ refs.toList, r.tid < UInt32.size ∧ r.seq < UInt32.size
 
+def unknownBounded {Observable : Type} (d : UnknownDetail Observable) : Prop :=
+  d.maxSteps < UInt64.size ∧
+    d.stepsExecuted < UInt64.size ∧
+    d.statesVisited < UInt64.size ∧
+    d.totalOps < UInt64.size ∧
+    opRefsBounded d.bestPrefix
+
 def verdictBounded {Op Response Observable InitErr : Type} :
     Verdict Op Response Observable InitErr → Prop
   | .linearizable w => opRefsBounded w
@@ -865,7 +936,23 @@ def verdictBounded {Op Response Observable InitErr : Type} :
     opRefsBounded pref ∧ ready.size < UInt32.size ∧
       ∀ rf ∈ ready.toList, rf.tid < UInt32.size ∧ rf.seq < UInt32.size
   | .nonLinearizable (.quiescentObserveMismatch w _ _) => opRefsBounded w
+  | .unknown detail => unknownBounded detail
   | _ => True
+
+theorem decodeUnknownDetail_encodeUnknownDetail {Observable : Type} [WireCodec Observable]
+    (d : UnknownDetail Observable) (rest : List UInt8) (hbound : unknownBounded d) :
+    decodeUnknownDetail (encodeUnknownDetail d ++ rest) = .ok (d, rest) := by
+  obtain ⟨hmax, hsteps, hvis, htot, ⟨hps, hpr⟩⟩ := hbound
+  unfold decodeUnknownDetail encodeUnknownDetail
+  simp only [List.append_assoc, bind, Except.bind, pure, Except.pure, WireCodec.roundtrip]
+  rw [decodeOpRefs_encodeOpRefs d.bestPrefix _ hps hpr]
+  dsimp only
+  simp only [WireCodec.roundtrip]
+  have h1 : (UInt64.ofNat d.maxSteps).toNat = d.maxSteps := by simp [Nat.mod_eq_of_lt hmax]
+  have h2 : (UInt64.ofNat d.stepsExecuted).toNat = d.stepsExecuted := by simp [Nat.mod_eq_of_lt hsteps]
+  have h3 : (UInt64.ofNat d.statesVisited).toNat = d.statesVisited := by simp [Nat.mod_eq_of_lt hvis]
+  have h4 : (UInt64.ofNat d.totalOps).toNat = d.totalOps := by simp [Nat.mod_eq_of_lt htot]
+  rw [h1, h2, h3, h4]
 
 theorem decodeVerdict_encodeVerdict {Op Response Observable InitErr : Type}
     [WireCodec Op] [WireCodec Response] [WireCodec Observable] [WireCodec InitErr]
@@ -878,7 +965,11 @@ theorem decodeVerdict_encodeVerdict {Op Response Observable InitErr : Type}
     have h := decodeOpRefs_encodeOpRefs w [] hs hr
     simp only [List.append_nil] at h
     simp [bind, Except.bind, h]
-  | unknown => rfl
+  | unknown detail =>
+    unfold decodeVerdict encodeVerdict
+    have h := decodeUnknownDetail_encodeUnknownDetail detail [] hbound
+    simp only [List.append_nil] at h
+    simp [bind, Except.bind, h]
   | malformedHistory reason =>
     unfold decodeVerdict encodeVerdict
     have h := WireCodec.roundtrip reason []
