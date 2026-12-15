@@ -30,7 +30,7 @@ structure Observable where
 structure State where
   maxSize : Nat
   entries : List (UInt8 × Int64)
-  deriving Repr, BEq
+  deriving Repr, BEq, Hashable
 
 def init (c : Config) : Except Unit State :=
   .ok { maxSize := c.maxSize.toNat, entries := [] }

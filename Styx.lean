@@ -5,6 +5,7 @@ public import Styx.WireCodec
 public import Styx.Spec
 public import Styx.Stream
 public import Styx.Parser
+public import Styx.Linearize
 public import Styx.RingBuffer
 public import Styx.OrderBook
 public import Styx.Allocator

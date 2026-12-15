@@ -34,7 +34,7 @@ structure Observable where
 structure State where
   capacity : Nat
   items    : List Int64
-  deriving Repr, BEq
+  deriving Repr, BEq, Hashable
 
 def init (c : Config) : Except InitError State :=
   if c.capacity = 0 then

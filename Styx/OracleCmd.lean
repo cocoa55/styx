@@ -19,6 +19,7 @@ macro_rules (kind := styxOracle)
     `(@[export $(sym "init")] def $(decl "init") (cfg : ByteArray) := Styx.Oracle.init $spec cfg
       @[export $(sym "step")] def $(decl "step") (s : _) (op : ByteArray) := Styx.Oracle.step $spec s op
       @[export $(sym "observe")] def $(decl "observe") (s : _) := Styx.Oracle.observe $spec s
-      @[export $(sym "input")] def $(decl "input") (op : ByteArray) := Styx.Oracle.input $spec op)
+      @[export $(sym "input")] def $(decl "input") (op : ByteArray) := Styx.Oracle.input $spec op
+      @[export $(sym "linearize")] def $(decl "linearize") (hist : ByteArray) (maxSteps : UInt64) := Styx.Oracle.linearize $spec hist maxSteps)
 
 end Styx.OracleCmd

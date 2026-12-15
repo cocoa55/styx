@@ -587,6 +587,17 @@ unsafe def explain (specName : Name) (trace impl : List UInt8) : MetaM String :=
   let out ← evalExpr String (mkConst ``String) e
   return out.replace s!"{specName.getPrefix}." ""
 
+unsafe def explainHistory (specName : Name) (hist : List UInt8) (maxSteps : Nat) : MetaM String := do
+  let info ← getConstInfo specName
+  let specTy ← whnfR info.type
+  let fnName ←
+    if specTy.isAppOf `Styx.RelationalSpec then pure `Styx.Explain.explainHistoryRelational
+    else if specTy.isAppOf `Styx.StateMachineSpec then pure `Styx.Explain.explainHistory
+    else throwError "styx-codegen: `{specName}` is not a StateMachineSpec or RelationalSpec"
+  let e ← mkAppM fnName #[mkConst specName, toExpr hist, toExpr maxSteps]
+  let out ← evalExpr String (mkConst ``String) e
+  return out.replace s!"{specName.getPrefix}." ""
+
 end StyxCodegen
 
 def specImports (spec : String) : IO (Array Import) := do
@@ -623,9 +634,27 @@ unsafe def main (args : List String) : IO UInt32 := do
     | ["--explain", spec, trace, impl] => runMeta spec do
         let s ← StyxCodegen.explain spec.toName (← readBytes trace) (← readBytes impl)
         IO.print s
+    | ["--explain-history", spec, hist] =>
+        unless ← System.FilePath.pathExists hist do
+          IO.eprintln s!"styx-codegen: history file not found: {hist}"
+          return 2
+        runMeta spec do
+          let s ← StyxCodegen.explainHistory spec.toName (← readBytes hist) 200000
+          IO.print s
+    | ["--explain-history", spec, hist, steps] =>
+        unless ← System.FilePath.pathExists hist do
+          IO.eprintln s!"styx-codegen: history file not found: {hist}"
+          return 2
+        match steps.toNat? with
+        | none =>
+          IO.eprintln s!"styx-codegen: invalid max-steps `{steps}`"
+          return 2
+        | some n => runMeta spec do
+            let s ← StyxCodegen.explainHistory spec.toName (← readBytes hist) n
+            IO.print s
     | [spec, out] => runMeta spec (StyxCodegen.generate spec.toName out)
     | _ =>
-      IO.eprintln "usage: styx-codegen <spec-decl> <out-dir> | --explain <spec-decl> <trace> [impl-transcript]"
+      IO.eprintln "usage: styx-codegen <spec-decl> <out-dir> | --explain <spec-decl> <trace> [impl-transcript] | --explain-history <spec-decl> <history> [max-steps]"
       return 2
   match res with
   | .ok _ => return 0

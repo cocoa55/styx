@@ -28,7 +28,7 @@ set(STYX_IR_DIR ${PROJECT_SOURCE_DIR}/.lake/build/ir)
 set(STYX_SPECS Styx.RingBuffer Styx.OrderBook Styx.Allocator Styx.Inbox Styx.Upstream.SpscQueue Styx.Upstream.LruCache)
 set(STYX_GEN_DIR ${CMAKE_BINARY_DIR}/gen)
 set(STYX_IR_C)
-foreach(mod IN ITEMS Styx Styx.Oracle Styx.Explain Styx.Ffi Styx.Lcg Styx.WireCodec Styx.Spec Styx.Stream Styx.Parser ${STYX_SPECS})
+foreach(mod IN ITEMS Styx Styx.Oracle Styx.Linearize Styx.Explain Styx.Ffi Styx.Lcg Styx.WireCodec Styx.Spec Styx.Stream Styx.Parser ${STYX_SPECS})
   string(REPLACE "." "/" path ${mod})
   list(APPEND STYX_IR_C ${STYX_IR_DIR}/${path}.c)
 endforeach()
@@ -54,21 +54,23 @@ add_custom_command(
   COMMENT "lake build (proofs + C emission) and styx-codegen"
   VERBATIM)
 
-add_library(styx_hardening INTERFACE)
-target_compile_options(styx_hardening INTERFACE
+add_library(styx_hardening_nosan INTERFACE)
+target_compile_options(styx_hardening_nosan INTERFACE
   -Wall -Wextra -Werror
   -fstack-protector-strong
   -D_GLIBCXX_ASSERTIONS
   -D_LIBCPP_HARDENING_MODE=_LIBCPP_HARDENING_MODE_EXTENSIVE
   $<$<NOT:$<CONFIG:Debug>>:-D_FORTIFY_SOURCE=3 -ftrivial-auto-var-init=zero>)
 if(UNIX AND NOT APPLE)
-  target_compile_options(styx_hardening INTERFACE -fstack-clash-protection)
+  target_compile_options(styx_hardening_nosan INTERFACE -fstack-clash-protection)
   if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64)$")
-    target_compile_options(styx_hardening INTERFACE -fcf-protection=full)
+    target_compile_options(styx_hardening_nosan INTERFACE -fcf-protection=full)
   endif()
-  target_link_options(styx_hardening INTERFACE
+  target_link_options(styx_hardening_nosan INTERFACE
     -Wl,-z,relro,-z,now,-z,noexecstack -Wl,--as-needed)
 endif()
+add_library(styx_hardening INTERFACE)
+target_link_libraries(styx_hardening INTERFACE styx_hardening_nosan)
 if(STYX_SANITIZE)
   target_compile_options(styx_hardening INTERFACE
     -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer)
@@ -89,7 +91,7 @@ endif()
 function(styx_lean_library name map)
   add_library(${name} SHARED ffi/styx_ffi_bridge.c ${STYX_IR_C} ${ARGN})
   target_include_directories(${name} PUBLIC ffi PRIVATE ${LEAN_PREFIX}/include)
-  target_link_libraries(${name} PRIVATE styx_hardening ${LEAN_SHARED})
+  target_link_libraries(${name} PRIVATE styx_hardening_nosan ${LEAN_SHARED})
   set_target_properties(${name} PROPERTIES
     C_VISIBILITY_PRESET hidden
     POSITION_INDEPENDENT_CODE ON
@@ -212,6 +214,12 @@ target_compile_options(styx_oracle_abi_test PRIVATE -stdlib=libc++ -Wconversion 
 target_link_options(styx_oracle_abi_test PRIVATE -stdlib=libc++)
 target_link_libraries(styx_oracle_abi_test PRIVATE styx_hardening styx_oracle_ring_buffer)
 
+add_executable(styx_allocator_linearize_abi_test cpp/allocator_linearize_abi_test.cpp ${STYX_GEN_HPP})
+target_include_directories(styx_allocator_linearize_abi_test PRIVATE cpp ${STYX_GEN_DIR})
+target_compile_options(styx_allocator_linearize_abi_test PRIVATE -stdlib=libc++ -Wconversion -Wsign-conversion)
+target_link_options(styx_allocator_linearize_abi_test PRIVATE -stdlib=libc++)
+target_link_libraries(styx_allocator_linearize_abi_test PRIVATE styx_hardening styx_oracle_allocator)
+
 set(STYX_CHECK_RB check Styx.RingBuffer.spec --impl ${PROJECT_SOURCE_DIR}/cpp/ring_buffer.hpp
     --type styx::ring_buffer::RingBuffer)
 add_test(NAME m3_oracle_abi COMMAND styx_oracle_abi_test)
@@ -220,6 +228,7 @@ add_test(NAME cli_rejects_out_of_range_runs COMMAND styx check Styx.RingBuffer.s
 add_test(NAME cli_rejects_signed_seed COMMAND styx check Styx.RingBuffer.spec --impl x.hpp --type T --seed -1)
 set_tests_properties(cli_rejects_out_of_range_runs cli_rejects_signed_seed PROPERTIES
   PASS_REGULAR_EXPRESSION "styx check <Spec.decl>")
+add_test(NAME m7_allocator_linearize_abi COMMAND styx_allocator_linearize_abi_test)
 add_test(NAME m3_check_prng COMMAND styx ${STYX_CHECK_RB} --runs 3000 --work ${CMAKE_BINARY_DIR}/m3/prng)
 add_test(NAME m3_check_prng_mutant_shrinks COMMAND styx ${STYX_CHECK_RB} -D STYX_M2_MUTANT
          --runs 3000 --work ${CMAKE_BINARY_DIR}/m3/mutant)
@@ -445,13 +454,42 @@ if(STYX_UPSTREAM)
            --impl ${PROJECT_SOURCE_DIR}/cpp/upstream/spsc_queue_adapter.hpp
            --type styx::upstream::spsc_queue::Adapter -I ${STYX_UPSTREAM_INC} --runs 5000
            --work ${CMAKE_BINARY_DIR}/upstream/spsc)
+  add_test(NAME upstream_spsc_queue_concurrent_check COMMAND styx check Styx.Upstream.SpscQueue.spec
+           --impl ${PROJECT_SOURCE_DIR}/cpp/upstream/spsc_queue_adapter.hpp
+           --type styx::upstream::spsc_queue::Adapter -I ${STYX_UPSTREAM_INC} --threads 2 --runs 2000
+           --work ${CMAKE_BINARY_DIR}/upstream/spsc_conc)
   add_test(NAME upstream_lru_cache_check COMMAND styx check Styx.Upstream.LruCache.spec
            --impl ${PROJECT_SOURCE_DIR}/cpp/upstream/lru_cache_adapter.hpp
            --type styx::upstream::lru_cache::Adapter -I ${STYX_UPSTREAM_INC} --runs 5000
            --work ${CMAKE_BINARY_DIR}/upstream/lru)
   set_tests_properties(upstream_spsc_queue_check upstream_lru_cache_check PROPERTIES
     PASS_REGULAR_EXPRESSION "styx gate 4/4 differential fuzz: ok" TIMEOUT 600)
+  set_tests_properties(upstream_spsc_queue_concurrent_check PROPERTIES
+    PASS_REGULAR_EXPRESSION "styx gate 4/4 concurrent check: ok" RUN_SERIAL ON TIMEOUT 600)
 endif()
+
+set(STYX_CONC_SPSC check Styx.Upstream.SpscQueue.spec
+    --impl ${PROJECT_SOURCE_DIR}/cpp/testdata/concurrent/lockfree_spsc.hpp --type styx_test::LockFreeSpsc)
+add_test(NAME m7_spsc_lockfree_ok COMMAND styx ${STYX_CONC_SPSC} --threads 2 --runs 2000 --forbid-allocs
+         --work ${CMAKE_BINARY_DIR}/m7/spsc_ok)
+add_test(NAME m7_spsc_relaxed_race_caught COMMAND styx ${STYX_CONC_SPSC} -D STYX_RACE_RELAXED --threads 2 --runs 2000
+         --work ${CMAKE_BINARY_DIR}/m7/spsc_relaxed)
+add_test(NAME m7_spsc_publish_early_race_caught COMMAND styx ${STYX_CONC_SPSC} -D STYX_RACE_PUBLISH_EARLY --threads 2 --runs 2000
+         --work ${CMAKE_BINARY_DIR}/m7/spsc_publish_early)
+set(STYX_CONC_MPMC check Styx.RingBuffer.spec
+    --impl ${PROJECT_SOURCE_DIR}/cpp/testdata/concurrent/mpmc_ring_buffer.hpp --type styx_test::MpmcRingBuffer)
+add_test(NAME m7_mpmc_ring_buffer_ok COMMAND styx ${STYX_CONC_MPMC} --threads 4 --runs 1000
+         --work ${CMAKE_BINARY_DIR}/m7/mpmc_ok)
+add_test(NAME m7_mpmc_dup_pop_race_caught COMMAND styx ${STYX_CONC_MPMC} -D STYX_MPMC_RACE_DUP_POP --threads 4 --runs 1000
+         --work ${CMAKE_BINARY_DIR}/m7/mpmc_dup_pop)
+set_tests_properties(m7_spsc_lockfree_ok m7_mpmc_ring_buffer_ok PROPERTIES
+  PASS_REGULAR_EXPRESSION "styx gate 4/4 concurrent check: ok" RUN_SERIAL ON TIMEOUT 600)
+set_tests_properties(m7_spsc_relaxed_race_caught PROPERTIES
+  PASS_REGULAR_EXPRESSION "ThreadSanitizer: data race.*styx shrink: exit 76, [0-9]+ ops -> shrunk to [0-9]+ op\\(s\\)"
+  FAIL_REGULAR_EXPRESSION "AddressSanitizer|UndefinedBehaviorSanitizer" RUN_SERIAL ON TIMEOUT 600)
+set_tests_properties(m7_spsc_publish_early_race_caught m7_mpmc_dup_pop_race_caught PROPERTIES
+  PASS_REGULAR_EXPRESSION "styx shrink: exit 1, [0-9]+ ops -> shrunk to [1-6] op\\(s\\) across [1-4] thread\\(s\\).*verdict: NOT linearizable.*(<-- blocks linearization|quiescent observe mismatch:.*<-- diverges)"
+  FAIL_REGULAR_EXPRESSION "ThreadSanitizer: data race|AddressSanitizer|UndefinedBehaviorSanitizer" RUN_SERIAL ON TIMEOUT 600)
 
 include(GNUInstallDirs)
 install(TARGETS styx_m0 RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})

@@ -5,6 +5,7 @@ STYX_0 {
     styx_oracle_step;
     styx_oracle_observe;
     styx_oracle_input;
+    styx_oracle_linearize;
     styx_oracle_free;
   local: *;
 };

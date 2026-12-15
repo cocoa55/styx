@@ -38,12 +38,12 @@ structure Observable where
 structure Block where
   addr : Nat
   size : Nat
-  deriving Repr, BEq, DecidableEq
+  deriving Repr, BEq, DecidableEq, Hashable
 
 structure State where
   poolSize : Nat
   live     : List Block
-  deriving Repr, BEq
+  deriving Repr
 
 def isPow2 (a : UInt32) : Bool :=
   a != 0 && (a &&& (a - 1)) == 0
@@ -62,6 +62,12 @@ def insertSorted (b : Block) : List Block → List Block
 def sortBlocks : List Block → List Block
   | [] => []
   | b :: bs => insertSorted b (sortBlocks bs)
+
+instance : BEq State where
+  beq a b := a.poolSize == b.poolSize && sortBlocks a.live == sortBlocks b.live
+
+instance : Hashable State where
+  hash s := mixHash (hash s.poolSize) (hash (sortBlocks s.live))
 
 def gapFits (gapStart gapEnd size align : Nat) : Bool :=
   let start := alignUp gapStart align

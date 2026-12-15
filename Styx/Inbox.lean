@@ -40,6 +40,20 @@ structure State where
   capacity : Nat
   msgs : List (String × ByteArray)
 
+instance : BEq State where
+  beq a b :=
+    a.capacity == b.capacity &&
+      a.msgs.length == b.msgs.length &&
+      (a.msgs.zip b.msgs).all fun (x, y) => x.1 == y.1 && x.2.data == y.2.data
+
+instance : Hashable State where
+  hash s :=
+    s.msgs.foldl
+      (fun h (t, b) =>
+        let h1 := mixHash h (hash t)
+        b.data.foldl (fun acc byte => mixHash acc (hash byte)) h1)
+      (hash s.capacity)
+
 def init (c : Config) : Except InitError State :=
   if c.capacity = 0 then .error .zeroCapacity else .ok { capacity := c.capacity.toNat, msgs := [] }
 
