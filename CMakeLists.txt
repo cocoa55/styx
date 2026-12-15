@@ -25,7 +25,7 @@ file(GLOB_RECURSE STYX_LEAN_SRCS CONFIGURE_DEPENDS
   ${PROJECT_SOURCE_DIR}/Styx/*.lean ${PROJECT_SOURCE_DIR}/StyxTest/*.lean
   ${PROJECT_SOURCE_DIR}/StyxCodegen/*.lean ${PROJECT_SOURCE_DIR}/StyxCodegen/*.hpp)
 set(STYX_IR_DIR ${PROJECT_SOURCE_DIR}/.lake/build/ir)
-set(STYX_SPECS Styx.RingBuffer Styx.OrderBook Styx.Allocator Styx.Inbox Styx.Upstream.SpscQueue Styx.Upstream.LruCache)
+set(STYX_SPECS Styx.RingBuffer Styx.OrderBook Styx.Allocator Styx.Inbox Styx.Upstream.SpscQueue Styx.Upstream.LruCache Styx.Upstream.MpmcQueue Styx.Upstream.ReaderWriterQueue)
 set(STYX_GEN_DIR ${CMAKE_BINARY_DIR}/gen)
 set(STYX_IR_C)
 foreach(mod IN ITEMS Styx Styx.Oracle Styx.Linearize Styx.Explain Styx.Ffi Styx.Lcg Styx.WireCodec Styx.Spec Styx.Stream Styx.Parser ${STYX_SPECS})
@@ -450,6 +450,15 @@ if(STYX_UPSTREAM)
   file(DOWNLOAD ${STYX_RAW}/lamerman/cpp-lru-cache/de1c4a03569bf3bd540e7f55ab5c2961411dbe22/include/lrucache.hpp
        ${STYX_UPSTREAM_INC}/lrucache.hpp
        EXPECTED_HASH SHA256=86b63f472c09150e80306a9e8a74310a085f4c086e9a9ccf1ffb1e3658ca53d8 TLS_VERIFY ON)
+  file(DOWNLOAD ${STYX_RAW}/rigtorp/MPMCQueue/62f249d170330c7f66557c4b4539fb98c78ad1ab/include/rigtorp/MPMCQueue.h
+       ${STYX_UPSTREAM_INC}/rigtorp/MPMCQueue.h
+       EXPECTED_HASH SHA256=20486399e74a65d434c7f57b38a9a9844754427e6a385dbd3ee36255a09e3485 TLS_VERIFY ON)
+  file(DOWNLOAD ${STYX_RAW}/cameron314/readerwriterqueue/07abad57d6dfb95926f29498318d566161603278/readerwriterqueue.h
+       ${STYX_UPSTREAM_INC}/readerwriterqueue/readerwriterqueue.h
+       EXPECTED_HASH SHA256=8b4f27749562752772b2495024baf2414417305d199fad00b24a9aeb0b1442fc TLS_VERIFY ON)
+  file(DOWNLOAD ${STYX_RAW}/cameron314/readerwriterqueue/07abad57d6dfb95926f29498318d566161603278/atomicops.h
+       ${STYX_UPSTREAM_INC}/readerwriterqueue/atomicops.h
+       EXPECTED_HASH SHA256=5a4338aff1fbb662eca7f86ae367e5e7a002e48218618f7333c471a686e5edc3 TLS_VERIFY ON)
   add_test(NAME upstream_spsc_queue_check COMMAND styx check Styx.Upstream.SpscQueue.spec
            --impl ${PROJECT_SOURCE_DIR}/cpp/upstream/spsc_queue_adapter.hpp
            --type styx::upstream::spsc_queue::Adapter -I ${STYX_UPSTREAM_INC} --runs 5000
@@ -462,10 +471,46 @@ if(STYX_UPSTREAM)
            --impl ${PROJECT_SOURCE_DIR}/cpp/upstream/lru_cache_adapter.hpp
            --type styx::upstream::lru_cache::Adapter -I ${STYX_UPSTREAM_INC} --runs 5000
            --work ${CMAKE_BINARY_DIR}/upstream/lru)
+  set(STYX_UPSTREAM_MPMC check Styx.Upstream.MpmcQueue.spec
+      --impl ${PROJECT_SOURCE_DIR}/cpp/upstream/mpmc_queue_adapter.hpp
+      --type styx::upstream::mpmc_queue::Adapter -I ${STYX_UPSTREAM_INC})
+  add_test(NAME upstream_mpmc_queue_spsc_concurrent_check COMMAND styx ${STYX_UPSTREAM_MPMC}
+           -D STYX_MPMC_SPSC --threads 2 --runs 1000 --forbid-allocs
+           --work ${CMAKE_BINARY_DIR}/upstream/mpmc_spsc_conc)
+  add_test(NAME upstream_mpmc_queue_mpmc_nonlin_caught COMMAND styx ${STYX_UPSTREAM_MPMC}
+           --threads 4 --runs 2000 --sched portfolio
+           --work ${CMAKE_BINARY_DIR}/upstream/mpmc_nonlin)
+  add_test(NAME upstream_mpmc_queue_blocking_deadlock_caught COMMAND styx ${STYX_UPSTREAM_MPMC}
+           -D STYX_MPMC_BLOCKING_DEADLOCK --threads 4 --runs 100 --max-ops 12 --deadlock-timeout 60
+           --work ${CMAKE_BINARY_DIR}/upstream/mpmc_deadlock)
+  set(STYX_UPSTREAM_RWQ check Styx.Upstream.ReaderWriterQueue.spec
+      --impl ${PROJECT_SOURCE_DIR}/cpp/upstream/reader_writer_queue_adapter.hpp
+      --type styx::upstream::reader_writer_queue::Adapter -I ${STYX_UPSTREAM_INC})
+  add_test(NAME upstream_rwq_concurrent_check COMMAND styx ${STYX_UPSTREAM_RWQ}
+           --threads 2 --runs 1000 --work ${CMAKE_BINARY_DIR}/upstream/rwq_conc)
+  add_test(NAME upstream_rwq_multi_consumer_race_caught COMMAND styx ${STYX_UPSTREAM_RWQ}
+           -D STYX_RWQ_MULTI_CONSUMER_RACE --threads 3 --runs 500 --max-ops 16
+           --work ${CMAKE_BINARY_DIR}/upstream/rwq_race)
   set_tests_properties(upstream_spsc_queue_check upstream_lru_cache_check PROPERTIES
     PASS_REGULAR_EXPRESSION "styx gate 4/4 differential fuzz: ok" TIMEOUT 600)
-  set_tests_properties(upstream_spsc_queue_concurrent_check PROPERTIES
+  set_tests_properties(upstream_spsc_queue_concurrent_check upstream_rwq_concurrent_check PROPERTIES
     PASS_REGULAR_EXPRESSION "styx gate 4/4 concurrent check: ok" RUN_SERIAL ON TIMEOUT 600)
+  set_tests_properties(upstream_mpmc_queue_spsc_concurrent_check PROPERTIES
+    PASS_REGULAR_EXPRESSION "styx gate 4/4 concurrent check: ok"
+    FAIL_REGULAR_EXPRESSION "ThreadSanitizer: data race|AddressSanitizer|UndefinedBehaviorSanitizer"
+    RUN_SERIAL ON TIMEOUT 600)
+  set_tests_properties(upstream_mpmc_queue_mpmc_nonlin_caught PROPERTIES
+    PASS_REGULAR_EXPRESSION "styx shrink: exit 1, [0-9]+ ops -> shrunk to [0-9]+ op\\(s\\) across [2-4] thread\\(s\\).*verdict: NOT linearizable"
+    FAIL_REGULAR_EXPRESSION "ThreadSanitizer: data race|AddressSanitizer|UndefinedBehaviorSanitizer"
+    RUN_SERIAL ON TIMEOUT 600)
+  set_tests_properties(upstream_mpmc_queue_blocking_deadlock_caught PROPERTIES
+    PASS_REGULAR_EXPRESSION "styx deadlock watchdog:.*styx shrink: exit 6, [0-9]+ ops -> shrunk to 1 op\\(s\\) across 1 thread\\(s\\).*styx: concurrent pass \\((tsan|asan\\+ubsan)\\) failed with exit 6.*styx: concurrent pass detected a deadlock or hang \\(exit 6\\); raise --deadlock-timeout"
+    FAIL_REGULAR_EXPRESSION "ThreadSanitizer: data race|AddressSanitizer|UndefinedBehaviorSanitizer"
+    RUN_SERIAL ON TIMEOUT 600)
+  set_tests_properties(upstream_rwq_multi_consumer_race_caught PROPERTIES
+    PASS_REGULAR_EXPRESSION "(ThreadSanitizer: data race.*styx shrink: exit 76, [0-9]+ ops -> shrunk to [0-9]+ op\\(s\\)|styx shrink: exit 1, [0-9]+ ops -> shrunk to [0-9]+ op\\(s\\).*verdict: NOT linearizable)"
+    FAIL_REGULAR_EXPRESSION "AddressSanitizer|UndefinedBehaviorSanitizer"
+    RUN_SERIAL ON TIMEOUT 600)
 endif()
 
 set(STYX_CONC_SPSC check Styx.Upstream.SpscQueue.spec
@@ -490,6 +535,76 @@ set_tests_properties(m7_spsc_relaxed_race_caught PROPERTIES
 set_tests_properties(m7_spsc_publish_early_race_caught m7_mpmc_dup_pop_race_caught PROPERTIES
   PASS_REGULAR_EXPRESSION "styx shrink: exit 1, [0-9]+ ops -> shrunk to [1-6] op\\(s\\) across [1-4] thread\\(s\\).*verdict: NOT linearizable.*(<-- blocks linearization|quiescent observe mismatch:.*<-- diverges)"
   FAIL_REGULAR_EXPRESSION "ThreadSanitizer: data race|AddressSanitizer|UndefinedBehaviorSanitizer" RUN_SERIAL ON TIMEOUT 600)
+
+set(STYX_M8_NOEQ check NoEqQueue.spec --spec-root ${PROJECT_SOURCE_DIR}/cpp/testdata/unmemoized
+    --impl ${PROJECT_SOURCE_DIR}/cpp/testdata/unmemoized/no_eq_queue.hpp --type styx_test::NoEqQueue)
+add_test(NAME m8_unmemoized_unknown_explains COMMAND styx ${STYX_M8_NOEQ} --threads 4 --linearize-steps 16
+         --runs 40 --max-ops 24 --work ${CMAKE_BINARY_DIR}/m8/no_eq_unknown)
+set_tests_properties(m8_unmemoized_unknown_explains PROPERTIES
+  PASS_REGULAR_EXPRESSION "styx warning: no_eq_queue State lacks BEq and Hashable.*styx check: unknown detail: 16/16 step\\(s\\) executed, 0 state\\(s\\) visited, deepest prefix [0-9]+/[0-9]+ op\\(s\\): (T[0-9]+#[0-9]+( -> T[0-9]+#[0-9]+)*|\\(empty\\)), memoization: DISABLED \\(State lacks BEq\\; linearizability search is unmemoized — add deriving BEq, Hashable to State\\).*styx: concurrent pass \\(tsan\\) failed with exit 7.*styx: concurrent pass exhausted the linearizability step budget \\(exit 7\\).*verdict: unknown \\(step budget 16 exhausted\\).*memoization: DISABLED \\(State lacks BEq\\; linearizability search is unmemoized — add deriving BEq, Hashable to State\\).*deepest valid prefix \\([0-9]+/[0-9]+ op\\(s\\)\\):"
+  FAIL_REGULAR_EXPRESSION "ThreadSanitizer: data race|AddressSanitizer|UndefinedBehaviorSanitizer" RUN_SERIAL ON TIMEOUT 600)
+add_test(NAME m8_unmemoized_warns_when_passing COMMAND styx ${STYX_M8_NOEQ} --threads 4 --runs 100 --max-ops 6
+         --work ${CMAKE_BINARY_DIR}/m8/no_eq_pass)
+set_tests_properties(m8_unmemoized_warns_when_passing PROPERTIES
+  PASS_REGULAR_EXPRESSION "styx warning: no_eq_queue State lacks BEq and Hashable.*styx gate 4/4 concurrent check: ok"
+  FAIL_REGULAR_EXPRESSION "ThreadSanitizer: data race|AddressSanitizer|UndefinedBehaviorSanitizer" RUN_SERIAL ON TIMEOUT 600)
+set(STYX_M8_EQONLY check EqOnlyQueue.spec --spec-root ${PROJECT_SOURCE_DIR}/cpp/testdata/unmemoized
+    --impl ${PROJECT_SOURCE_DIR}/cpp/testdata/unmemoized/eq_only_queue.hpp --type styx_test::EqOnlyQueue)
+add_test(NAME m8_weak_hash_unknown_explains COMMAND styx ${STYX_M8_EQONLY} --threads 4 --linearize-steps 16
+         --runs 40 --max-ops 24 --work ${CMAKE_BINARY_DIR}/m8/eq_only_unknown)
+set_tests_properties(m8_weak_hash_unknown_explains PROPERTIES
+  PASS_REGULAR_EXPRESSION "styx warning: eq_only_queue State has BEq but lacks Hashable\\; falling back to observe\\(\\) hash.*styx check: unknown detail: 16/16 step\\(s\\) executed, [0-9]+ state\\(s\\) visited, deepest prefix [0-9]+/[0-9]+ op\\(s\\): (T[0-9]+#[0-9]+( -> T[0-9]+#[0-9]+)*|\\(empty\\)), memoization: WEAK HASH \\(State has BEq but lacks Hashable — falling back to observe\\(\\) hash\\; add deriving Hashable to State\\) \\([0-9]+ distinct \\(pos, state\\) state\\(s\\) visited\\).*styx: concurrent pass \\(tsan\\) failed with exit 7.*styx: concurrent pass exhausted the linearizability step budget \\(exit 7\\).*verdict: unknown \\(step budget 16 exhausted\\).*memoization: WEAK HASH \\(State has BEq but lacks Hashable — falling back to observe\\(\\) hash\\; add deriving Hashable to State\\) \\([0-9]+ distinct \\(pos, state\\) state\\(s\\) visited\\).*deepest valid prefix \\([0-9]+/[0-9]+ op\\(s\\)\\):"
+  FAIL_REGULAR_EXPRESSION "ThreadSanitizer: data race|AddressSanitizer|UndefinedBehaviorSanitizer" RUN_SERIAL ON TIMEOUT 600)
+
+add_test(NAME cli_rejects_deadlock_timeout_single_thread COMMAND styx check Styx.RingBuffer.spec --impl x.hpp --type T
+         --deadlock-timeout 100)
+set_tests_properties(cli_rejects_deadlock_timeout_single_thread PROPERTIES
+  PASS_REGULAR_EXPRESSION "--deadlock-timeout requires --threads > 1")
+set(STYX_M8_HANG check Styx.RingBuffer.spec
+    --impl ${PROJECT_SOURCE_DIR}/cpp/testdata/concurrent/hang_queue.hpp --type styx_test::HangQueue)
+add_test(NAME m8_slow_progress_no_false_deadlock COMMAND styx ${STYX_M8_HANG} -D STYX_HANG_SLOW_PROGRESS_OK
+         --threads 4 --runs 10 --max-ops 24 --deadlock-timeout 60 --work ${CMAKE_BINARY_DIR}/m8/hang_slow_ok)
+set_tests_properties(m8_slow_progress_no_false_deadlock PROPERTIES
+  PASS_REGULAR_EXPRESSION "styx gate 4/4 concurrent check: ok"
+  FAIL_REGULAR_EXPRESSION "styx deadlock watchdog|ThreadSanitizer: data race|AddressSanitizer|UndefinedBehaviorSanitizer"
+  RUN_SERIAL ON TIMEOUT 600)
+add_test(NAME m8_deadlock_mutant_caught_and_shrinks COMMAND styx ${STYX_M8_HANG} -D STYX_HANG_DEADLOCK_MUTANT
+         --threads 4 --runs 200 --max-ops 12 --deadlock-timeout 60 --work ${CMAKE_BINARY_DIR}/m8/hang_deadlock)
+set_tests_properties(m8_deadlock_mutant_caught_and_shrinks PROPERTIES
+  PASS_REGULAR_EXPRESSION "styx deadlock watchdog:.*styx shrink: exit 6, [0-9]+ ops -> shrunk to 2 op\\(s\\) across 2 thread\\(s\\).*styx: concurrent pass \\(tsan\\) failed with exit 6.*styx: concurrent pass detected a deadlock or hang \\(exit 6\\); raise --deadlock-timeout"
+  FAIL_REGULAR_EXPRESSION "ThreadSanitizer: data race|AddressSanitizer|UndefinedBehaviorSanitizer"
+  RUN_SERIAL ON TIMEOUT 600)
+add_test(NAME m8_livelock_mutant_caught_and_shrinks COMMAND styx ${STYX_M8_HANG} -D STYX_HANG_LIVELOCK_MUTANT
+         --threads 4 --runs 200 --max-ops 12 --deadlock-timeout 60 --work ${CMAKE_BINARY_DIR}/m8/hang_livelock)
+set_tests_properties(m8_livelock_mutant_caught_and_shrinks PROPERTIES
+  PASS_REGULAR_EXPRESSION "styx deadlock watchdog:.*styx shrink: exit 6, [0-9]+ ops -> shrunk to 1 op\\(s\\) across 1 thread\\(s\\).*styx: concurrent pass \\(tsan\\) failed with exit 6.*styx: concurrent pass detected a deadlock or hang \\(exit 6\\); raise --deadlock-timeout"
+  FAIL_REGULAR_EXPRESSION "ThreadSanitizer: data race|AddressSanitizer|UndefinedBehaviorSanitizer"
+  RUN_SERIAL ON TIMEOUT 600)
+
+add_test(NAME cli_rejects_sched_single_thread COMMAND styx check Styx.RingBuffer.spec --impl x.hpp --type T
+         --threads 1 --sched pct)
+set_tests_properties(cli_rejects_sched_single_thread PROPERTIES
+  PASS_REGULAR_EXPRESSION "--sched requires --threads > 1")
+add_test(NAME cli_rejects_pct_depth_single_thread COMMAND styx check Styx.RingBuffer.spec --impl x.hpp --type T
+         --threads 1 --pct-depth 2)
+set_tests_properties(cli_rejects_pct_depth_single_thread PROPERTIES
+  PASS_REGULAR_EXPRESSION "--pct-depth requires --threads > 1")
+set(STYX_M8_PCT check Styx.RingBuffer.spec
+    --impl ${PROJECT_SOURCE_DIR}/cpp/testdata/concurrent/pct_race_queue.hpp --type styx_test::PctRaceQueue)
+add_test(NAME m8_pct_queue_ok COMMAND styx ${STYX_M8_PCT} --threads 3 --runs 300 --sched portfolio
+         --work ${CMAKE_BINARY_DIR}/m8/pct_ok)
+set_tests_properties(m8_pct_queue_ok PROPERTIES
+  PASS_REGULAR_EXPRESSION "styx gate 4/4 concurrent check: ok"
+  FAIL_REGULAR_EXPRESSION "ThreadSanitizer: data race|AddressSanitizer|UndefinedBehaviorSanitizer"
+  RUN_SERIAL ON TIMEOUT 600)
+add_test(NAME m8_pct_rare_interleaving_caught_and_shrinks COMMAND styx ${STYX_M8_PCT} -D STYX_PCT_RARE_RACE
+         --threads 3 --runs 200 --max-ops 12 --sched pct --work ${CMAKE_BINARY_DIR}/m8/pct_rare)
+add_test(NAME m8_pct_portfolio_rare_interleaving_caught COMMAND styx ${STYX_M8_PCT} -D STYX_PCT_RARE_RACE
+         --threads 3 --runs 400 --max-ops 12 --sched portfolio --work ${CMAKE_BINARY_DIR}/m8/pct_portfolio_rare)
+set_tests_properties(m8_pct_rare_interleaving_caught_and_shrinks m8_pct_portfolio_rare_interleaving_caught PROPERTIES
+  PASS_REGULAR_EXPRESSION "styx shrink: exit 1, [0-9]+ ops -> shrunk to [2-5] op\\(s\\) across [2-3] thread\\(s\\).*styx: concurrent pass \\((tsan|asan\\+ubsan)\\) failed with exit 1.*verdict: NOT linearizable.*(<-- blocks linearization|quiescent observe mismatch:.*<-- diverges)"
+  FAIL_REGULAR_EXPRESSION "ThreadSanitizer: data race|AddressSanitizer|UndefinedBehaviorSanitizer"
+  RUN_SERIAL ON TIMEOUT 600)
 
 include(GNUInstallDirs)
 install(TARGETS styx_m0 RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})

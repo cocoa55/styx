@@ -271,8 +271,18 @@ def explainHistoryCore {Config Op Response Observable InitErr : Type}
   | .linearizable witness =>
     out := out ++ "verdict: linearizable\n"
     out := out ++ s!"  witness: {fmtRefs witness}\n"
-  | .unknown =>
-    out := out ++ s!"verdict: unknown (step budget {maxSteps} exhausted)\n"
+  | .unknown detail =>
+    out := out ++ s!"verdict: unknown (step budget {detail.maxSteps} exhausted)\n"
+    if !detail.hasStateEq && !detail.hasStateHash then
+      out := out ++ "  memoization: DISABLED (State lacks BEq; linearizability search is unmemoized — add deriving BEq, Hashable to State)\n"
+    else if !detail.hasStateEq then
+      out := out ++ "  memoization: DISABLED (State lacks BEq; linearizability search is unmemoized — add deriving BEq to State)\n"
+    else if !detail.hasStateHash then
+      out := out ++ s!"  memoization: WEAK HASH (State has BEq but lacks Hashable — falling back to observe() hash; add deriving Hashable to State) ({detail.statesVisited} distinct (pos, state) state(s) visited)\n"
+    else
+      out := out ++ s!"  memoization: enabled ({detail.statesVisited} distinct (pos, state) state(s) visited)\n"
+    out := out ++ s!"  deepest valid prefix ({detail.bestPrefix.size}/{detail.totalOps} op(s)): {fmtRefs detail.bestPrefix}\n"
+    out := out ++ s!"  spec observe after prefix: {fmt detail.obsAtPrefix}\n"
   | .malformedHistory reason =>
     out := out ++ s!"verdict: malformed history ({reason})\n"
   | .nonLinearizable detail =>

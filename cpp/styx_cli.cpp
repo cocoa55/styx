@@ -51,6 +51,12 @@ struct Options {
   bool max_ops_set = false;
   std::size_t threads = 1;
   std::string linearize_steps = "200000";
+  std::string deadlock_timeout = "500";
+  bool deadlock_timeout_set = false;
+  std::string sched = "portfolio";
+  bool sched_set = false;
+  std::string pct_depth = "3";
+  bool pct_depth_set = false;
   bool forbid_allocs = false;
   bool spec_breaks = false;
   std::size_t keep_going = 1;
@@ -337,17 +343,32 @@ int build_external(const Options& o, const fs::path& spec_root, const std::strin
     const std::string tc((std::istreambuf_iterator<char>(src)), std::istreambuf_iterator<char>());
     write_text_if_changed(lake_dir / "lean-toolchain", tc);
   }
+  std::vector<std::string> roots{mod};
+  std::error_code dec;
+  for (const auto& entry : fs::directory_iterator(spec_root, dec)) {
+    if (!entry.is_regular_file() || entry.path().extension() != ".lean") continue;
+    const std::string stem = entry.path().stem().string();
+    if (valid_spec_name(stem + ".x") && std::find(roots.begin(), roots.end(), stem) == roots.end()) {
+      roots.push_back(stem);
+    }
+  }
+  std::sort(roots.begin(), roots.end());
+  std::string roots_toml;
+  for (std::size_t i = 0; i < roots.size(); ++i) {
+    if (i > 0) roots_toml += ", ";
+    roots_toml += toml_string(roots[i]);
+  }
   write_text_if_changed(lake_dir / "lakefile.toml",
                         "name = \"styxext\"\n\n[[require]]\nname = \"styx\"\npath = " + toml_string(STYX_SOURCE_DIR) +
                             "\n\n[[lean_lib]]\nname = \"StyxSpecs\"\nsrcDir = " +
-                            toml_string(fs::absolute(spec_root).string()) + "\nroots = [" + toml_string(mod) +
+                            toml_string(fs::absolute(spec_root).string()) + "\nroots = [" + roots_toml +
                             "]\n\n[[lean_lib]]\nname = \"StyxExt\"\n");
   write_text_if_changed(
       lake_dir / "StyxExt.lean",
       "module\n\npublic import Styx.Oracle\npublic import " + mod +
           "\nmeta import Styx.OracleCmd\n\n@[expose] public section\n\nnamespace StyxExt\n\nstyx_oracle " + snake +
           " := _root_." + o.spec + "\n\nend StyxExt\n");
-  int rc = run({STYX_LAKE, "build", "StyxSpecs", "StyxExt"}, lake_dir.string());
+  int rc = run({STYX_LAKE, "build", "StyxExt"}, lake_dir.string());
   if (rc != 0) return rc;
   std::vector<std::string> ir_files;
   for (const auto& entry : fs::recursive_directory_iterator(lake_dir / ".lake" / "build" / "ir")) {
@@ -546,19 +567,24 @@ int run_concurrent(const Options& o, const fs::path& impl, const std::string& sn
     fs::remove(min_work, ec);
     fs::remove(min_hist, ec);
     int rc = run({bin.string(), "--threads", threads_str, "--seed", o.seed, "--runs", conc_runs, "--max-ops",
-                  conc_max_ops, "--linearize-steps", o.linearize_steps, "--artifact", work_art.string(),
-                  "--history-out", hist_art.string()},
+                  conc_max_ops, "--linearize-steps", o.linearize_steps, "--deadlock-timeout", o.deadlock_timeout,
+                  "--sched", o.sched, "--pct-depth", o.pct_depth, "--artifact", work_art.string(), "--history-out",
+                  hist_art.string()},
                  std::nullopt, pass_env);
     if (rc == 0) return 0;
-    if ((rc == 76 || rc == 77 || rc == 78 || rc == 79 || rc == 80 || rc >= 128) && fs::exists(work_art)) {
+    if ((rc == 6 || rc == 76 || rc == 77 || rc == 78 || rc == 79 || rc == 80 || rc >= 128) && fs::exists(work_art)) {
       static_cast<void>(run({bin.string(), "--shrink-workload", work_art.string(), "--threads", threads_str,
-                             "--linearize-steps", o.linearize_steps, "--history-out", min_hist.string()},
+                             "--linearize-steps", o.linearize_steps, "--deadlock-timeout", o.deadlock_timeout,
+                             "--sched", o.sched, "--pct-depth", o.pct_depth, "--history-out", min_hist.string()},
                             std::nullopt, pass_env));
     }
     gate(4, "concurrent check", rc);
     std::printf("styx: concurrent pass (%s) failed with exit %d\n", label, rc);
     if (rc == 80 && (fs::exists(min_work) || fs::exists(work_art))) {
       std::printf("styx: the Lean oracle crashed on this workload; the implementation was not at fault\n");
+    } else if (rc == 6) {
+      std::printf("styx: concurrent pass detected a deadlock or hang (exit 6); raise --deadlock-timeout if "
+                  "legitimate bursts take longer\n");
     } else if (rc == 1 && fs::exists(min_hist)) {
       std::printf("styx: minimal concurrent counterexample (timeline & linearizability diagnosis)\n");
       std::fflush(stdout);
@@ -567,11 +593,34 @@ int run_concurrent(const Options& o, const fs::path& impl, const std::string& sn
                             lake_dir.string()));
       std::printf("styx: replay history with %s --replay-history %s --linearize-steps %s\n", bin.c_str(),
                   min_hist.c_str(), o.linearize_steps.c_str());
+    } else if (rc == 7) {
+      std::printf("styx: concurrent pass exhausted the linearizability step budget (exit 7)\n");
+      if (fs::exists(hist_art)) {
+        std::printf("styx: concurrent history hitting linearizability step limit (timeline & diagnosis)\n");
+        std::fflush(stdout);
+        static_cast<void>(run({STYX_LAKE, "exe", "styx-codegen", "--explain-history", o.spec, hist_art.string(),
+                               o.linearize_steps},
+                              lake_dir.string()));
+        std::printf("styx: replay history with %s --replay-history %s --linearize-steps %s\n", bin.c_str(),
+                    hist_art.c_str(), o.linearize_steps.c_str());
+      }
+    } else if (rc == 2) {
+      std::printf("styx: concurrent pass encountered an oracle or history error (exit 2)\n");
+      if (fs::exists(hist_art)) {
+        std::fflush(stdout);
+        static_cast<void>(run({STYX_LAKE, "exe", "styx-codegen", "--explain-history", o.spec, hist_art.string(),
+                               o.linearize_steps},
+                              lake_dir.string()));
+        std::printf("styx: replay history with %s --replay-history %s --linearize-steps %s\n", bin.c_str(),
+                    hist_art.c_str(), o.linearize_steps.c_str());
+      }
     }
     const fs::path& replay_work = fs::exists(min_work) ? min_work : work_art;
     if (fs::exists(replay_work)) {
-      std::printf("styx: replay workload with %s --replay-workload %s --threads %s --retries 8 --linearize-steps %s\n",
-                  bin.c_str(), replay_work.c_str(), threads_str.c_str(), o.linearize_steps.c_str());
+      std::printf("styx: replay workload with %s --replay-workload %s --threads %s --retries 8 --linearize-steps %s "
+                  "--deadlock-timeout %s\n",
+                  bin.c_str(), replay_work.c_str(), threads_str.c_str(), o.linearize_steps.c_str(),
+                  o.deadlock_timeout.c_str());
     }
     std::fflush(stdout);
     return rc;
@@ -1063,7 +1112,8 @@ int usage() {
   std::fprintf(stderr,
                "usage: styx new parser|machine <Name> [--dir DIR]\n"
                "       styx check <Spec.decl> --impl <header> --type <C++ type> [--backend hybrid|prng|libfuzzer]\n"
-               "                  [--threads N] [--linearize-steps N]\n"
+               "                  [--threads N] [--linearize-steps N] [--deadlock-timeout MS]\n"
+               "                  [--sched portfolio|pct|contention] [--pct-depth N]\n"
                "                  [--runs N] [--fuzz-runs N] [--seed N] [--max-ops N] [--keep-going N] [--forbid-allocs]\n"
                "                  [--work DIR] [--spec-root DIR] [-D NAME[=VALUE]]... [-I DIR]...\n"
                "                  [--link FILE|FLAG]...\n"
@@ -1118,6 +1168,19 @@ int main(int argc, char** argv) try {
       o.threads = static_cast<std::size_t>(*n);
     } else if (a == "--linearize-steps") {
       o.linearize_steps = v;
+    } else if (a == "--deadlock-timeout") {
+      const auto ms = parse_u64(v);
+      if (!ms || *ms < 1) return usage();
+      o.deadlock_timeout = v;
+      o.deadlock_timeout_set = true;
+    } else if (a == "--sched" && (v == "portfolio" || v == "pct" || v == "contention")) {
+      o.sched = v;
+      o.sched_set = true;
+    } else if (a == "--pct-depth") {
+      const auto d = parse_u64(v);
+      if (!d || *d > 16U) return usage();
+      o.pct_depth = v;
+      o.pct_depth_set = true;
     } else if (a == "--keep-going") {
       const auto n = parse_u64(v);
       if (!n) return usage();
@@ -1159,6 +1222,14 @@ int main(int argc, char** argv) try {
   }
   for (const std::string& n : {o.runs, o.fuzz_runs, o.seed, o.max_ops, o.linearize_steps}) {
     if (!parse_u64(n)) return usage();
+  }
+  if (o.deadlock_timeout_set && o.threads <= 1) {
+    std::fprintf(stderr, "styx: --deadlock-timeout requires --threads > 1\n");
+    return kUsage;
+  }
+  if ((o.sched_set || o.pct_depth_set) && o.threads <= 1) {
+    std::fprintf(stderr, "styx: %s requires --threads > 1\n", o.sched_set ? "--sched" : "--pct-depth");
+    return kUsage;
   }
   if (o.threads > 1) {
     if (!o.impl_b.empty()) {

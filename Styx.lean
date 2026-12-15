@@ -12,6 +12,8 @@ public import Styx.Allocator
 public import Styx.Inbox
 public import Styx.Upstream.SpscQueue
 public import Styx.Upstream.LruCache
+public import Styx.Upstream.MpmcQueue
+public import Styx.Upstream.ReaderWriterQueue
 public import Styx.Oracle
 public import Styx.Explain
 public import Styx.Ffi
