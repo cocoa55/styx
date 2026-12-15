@@ -29,7 +29,7 @@ namespace fs = std::filesystem;
 constexpr int kGateFailed = 3;
 constexpr int kUsage = 64;
 
-std::optional<std::uint64_t> parse_u64(std::string_view s) {
+std::optional<std::uint64_t> parse_u64(const std::string& s) {
   if (s.empty()) return std::nullopt;
   std::uint64_t v = 0;
   const auto* end = s.data() + s.size();
@@ -538,18 +538,21 @@ int run_concurrent(const Options& o, const fs::path& impl, const std::string& sn
   const fs::path min_hist = hist_art.string() + ".min";
   std::error_code ec;
 
-  const auto run_pass = [&](const fs::path& bin, const char* label) -> int {
+  const auto run_pass = [&](const fs::path& bin, const char* label,
+                            const std::vector<std::string>& pass_env) -> int {
     fs::remove(work_art, ec);
     fs::remove(hist_art, ec);
     fs::remove(min_work, ec);
     fs::remove(min_hist, ec);
     int rc = run({bin.string(), "--threads", threads_str, "--seed", o.seed, "--runs", conc_runs, "--max-ops",
                   conc_max_ops, "--linearize-steps", o.linearize_steps, "--artifact", work_art.string(),
-                  "--history-out", hist_art.string()});
+                  "--history-out", hist_art.string()},
+                 std::nullopt, pass_env);
     if (rc == 0) return 0;
     if ((rc == 76 || rc == 77 || rc == 78 || rc == 79 || rc == 80 || rc >= 128) && fs::exists(work_art)) {
       static_cast<void>(run({bin.string(), "--shrink-workload", work_art.string(), "--threads", threads_str,
-                             "--linearize-steps", o.linearize_steps, "--history-out", min_hist.string()}));
+                             "--linearize-steps", o.linearize_steps, "--history-out", min_hist.string()},
+                            std::nullopt, pass_env));
     }
     gate(4, "concurrent check", rc);
     std::printf("styx: concurrent pass (%s) failed with exit %d\n", label, rc);
@@ -573,8 +576,14 @@ int run_concurrent(const Options& o, const fs::path& impl, const std::string& sn
     return rc;
   };
 
-  if (const int rc = run_pass(driver_tsan, "tsan"); rc != 0) return rc;
-  if (const int rc = run_pass(driver_asan, "asan+ubsan"); rc != 0) return rc;
+  const std::vector<std::string> tsan_env{
+      "TSAN_OPTIONS=halt_on_error=1:abort_on_error=0:exitcode=76:second_deadlock_stack=1",
+      "UBSAN_OPTIONS=",
+      "ASAN_OPTIONS=",
+  };
+  const std::vector<std::string> asan_env{"TSAN_OPTIONS="};
+  if (const int rc = run_pass(driver_tsan, "tsan", tsan_env); rc != 0) return rc;
+  if (const int rc = run_pass(driver_asan, "asan+ubsan", asan_env); rc != 0) return rc;
   gate(4, "concurrent check", 0);
   return 0;
 }
