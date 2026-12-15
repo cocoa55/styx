@@ -29,6 +29,32 @@ inline void hang_pause() noexcept {
 #endif
 }
 
+struct SpinLock {
+  std::atomic<bool> locked{false};
+
+  void lock() noexcept {
+    while (locked.exchange(true, std::memory_order_acquire)) {
+      while (locked.load(std::memory_order_relaxed)) {
+        hang_pause();
+      }
+      std::this_thread::yield();
+    }
+  }
+
+  void unlock() noexcept { locked.store(false, std::memory_order_release); }
+};
+
+class SpinGuard {
+ public:
+  explicit SpinGuard(SpinLock& lk) noexcept : lk_(lk) { lk_.lock(); }
+  ~SpinGuard() noexcept { lk_.unlock(); }
+  SpinGuard(const SpinGuard&) = delete;
+  SpinGuard& operator=(const SpinGuard&) = delete;
+
+ private:
+  SpinLock& lk_;
+};
+
 class HangQueue {
  public:
   [[nodiscard]] static std::expected<HangQueue, rb::spec::InitError> create(const rb::spec::Config& cfg) {
@@ -41,12 +67,20 @@ class HangQueue {
   }
 
   [[nodiscard]] rb::spec::Observable observe() const {
+#if defined(STYX_HANG_DEADLOCK_MUTANT)
+    const SpinGuard lock(core_->spin_a);
+#else
     const std::lock_guard<std::mutex> lock(core_->mu);
+#endif
     return rb::spec::Observable{static_cast<std::uint64_t>(core_->items.size()), core_->capacity};
   }
 
   [[nodiscard]] bool check_invariants() const {
+#if defined(STYX_HANG_DEADLOCK_MUTANT)
+    const SpinGuard lock(core_->spin_a);
+#else
     const std::lock_guard<std::mutex> lock(core_->mu);
+#endif
     return core_->capacity > 0 && core_->items.size() <= core_->capacity;
   }
 
@@ -55,7 +89,8 @@ class HangQueue {
     explicit Core(std::uint64_t cap) : capacity(cap) {}
     std::uint64_t capacity;
     mutable std::mutex mu;
-    mutable std::mutex aux_mu;
+    mutable SpinLock spin_a;
+    mutable SpinLock spin_b;
     std::condition_variable cv_not_empty;
     std::condition_variable cv_not_full;
     std::deque<std::int64_t> items;
@@ -65,9 +100,9 @@ class HangQueue {
 
   rb::spec::Response apply(const rb::OpPush& o) {
 #if defined(STYX_HANG_DEADLOCK_MUTANT)
-    const std::lock_guard<std::mutex> lock_a(core_->mu);
+    const SpinGuard lock_a(core_->spin_a);
     std::this_thread::sleep_for(std::chrono::milliseconds(10));
-    const std::lock_guard<std::mutex> lock_b(core_->aux_mu);
+    const SpinGuard lock_b(core_->spin_b);
     if (core_->items.size() >= core_->capacity) return std::unexpected(rb::RingBufferError::full);
     core_->items.push_back(o.value);
     return std::int64_t{0};
@@ -97,9 +132,9 @@ class HangQueue {
 
   rb::spec::Response apply(const rb::OpPop&) {
 #if defined(STYX_HANG_DEADLOCK_MUTANT)
-    const std::lock_guard<std::mutex> lock_b(core_->aux_mu);
+    const SpinGuard lock_b(core_->spin_b);
     std::this_thread::sleep_for(std::chrono::milliseconds(10));
-    const std::lock_guard<std::mutex> lock_a(core_->mu);
+    const SpinGuard lock_a(core_->spin_a);
     if (core_->items.empty()) return std::unexpected(rb::RingBufferError::empty);
     const std::int64_t v = core_->items.front();
     core_->items.pop_front();
@@ -135,8 +170,8 @@ class HangQueue {
 
   rb::spec::Response apply(const rb::OpClear&) {
 #if defined(STYX_HANG_DEADLOCK_MUTANT)
-    const std::lock_guard<std::mutex> lock_a(core_->mu);
-    const std::lock_guard<std::mutex> lock_b(core_->aux_mu);
+    const SpinGuard lock_a(core_->spin_a);
+    const SpinGuard lock_b(core_->spin_b);
     core_->items.clear();
     return std::int64_t{0};
 #elif defined(STYX_HANG_SLOW_PROGRESS_OK)

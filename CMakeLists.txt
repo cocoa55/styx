@@ -478,7 +478,7 @@ if(STYX_UPSTREAM)
            -D STYX_MPMC_SPSC --threads 2 --runs 1000 --forbid-allocs
            --work ${CMAKE_BINARY_DIR}/upstream/mpmc_spsc_conc)
   add_test(NAME upstream_mpmc_queue_mpmc_nonlin_caught COMMAND styx ${STYX_UPSTREAM_MPMC}
-           --threads 4 --runs 5000 --sched contention --forbid-allocs
+           --threads 4 --runs 2000 --sched portfolio
            --work ${CMAKE_BINARY_DIR}/upstream/mpmc_nonlin)
   add_test(NAME upstream_mpmc_queue_blocking_deadlock_caught COMMAND styx ${STYX_UPSTREAM_MPMC}
            -D STYX_MPMC_BLOCKING_DEADLOCK --threads 4 --runs 100 --max-ops 12 --deadlock-timeout 60

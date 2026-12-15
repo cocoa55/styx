@@ -1,10 +1,12 @@
 #pragma once
 
 #include "mpmc_queue_contract.hpp"
+#include "styx_sched.hpp"
 
 #include <rigtorp/MPMCQueue.h>
 
 #include <algorithm>
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <expected>
@@ -26,8 +28,29 @@ using styx::mpmc_queue::ReplyItem;
 
 struct Item {
   Item() noexcept = default;
-  explicit Item(std::int64_t v) noexcept : value(v) {}
+  explicit Item(std::int64_t v) noexcept : value(v) {
+    for (std::size_t i = 0; i < words.size(); ++i) {
+      words[i] = static_cast<std::uint64_t>(v) ^ (0x9e3779b97f4a7c15ULL * (i + 1U));
+    }
+    styx::sched::preempt_point();
+  }
+  Item(const Item&) noexcept = default;
+  Item(Item&&) noexcept = default;
+  Item& operator=(const Item&) noexcept = default;
+  Item& operator=(Item&&) noexcept = default;
+  ~Item() noexcept = default;
+
+  [[nodiscard]] std::optional<std::int64_t> read() const noexcept {
+    for (std::size_t i = 0; i < words.size(); ++i) {
+      if (words[i] != (static_cast<std::uint64_t>(value) ^ (0x9e3779b97f4a7c15ULL * (i + 1U)))) {
+        return std::nullopt;
+      }
+    }
+    return value;
+  }
+
   std::int64_t value = 0;
+  std::array<std::uint64_t, 8> words{};
 };
 
 static_assert(std::is_nothrow_destructible_v<Item>);
@@ -77,16 +100,16 @@ class Adapter {
     Item out{};
 #ifdef STYX_MPMC_BLOCKING_DEADLOCK
     q_->pop(out);
-    return ReplyItem{out.value};
+    return ReplyItem{out.read()};
 #else
     if (!q_->try_pop(out)) return ReplyItem{std::nullopt};
-    return ReplyItem{out.value};
+    return ReplyItem{out.read()};
 #endif
   }
 
   spec::Response apply(const OpTryConsume&) {
     std::optional<std::int64_t> seen;
-    if (!q_->try_consume([&seen](Item&& item) noexcept { seen = item.value; })) return ReplyItem{std::nullopt};
+    if (!q_->try_consume([&seen](Item&& item) noexcept { seen = item.read(); })) return ReplyItem{std::nullopt};
     return ReplyItem{seen};
   }
 
