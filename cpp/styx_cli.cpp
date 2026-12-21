@@ -580,6 +580,14 @@ int run_concurrent(const Options& o, const fs::path& impl, const std::string& sn
     }
     gate(4, "concurrent check", rc);
     std::printf("styx: concurrent pass (%s) failed with exit %d\n", label, rc);
+    const auto explain = [&](const fs::path& hist) {
+      std::fflush(stdout);
+      static_cast<void>(run({STYX_LAKE, "exe", "styx-codegen", "--explain-history", o.spec, hist.string(),
+                             o.linearize_steps},
+                            lake_dir.string()));
+      std::printf("styx: replay history with %s --replay-history %s --linearize-steps %s\n", bin.c_str(),
+                  hist.c_str(), o.linearize_steps.c_str());
+    };
     if (rc == 80 && (fs::exists(min_work) || fs::exists(work_art))) {
       std::printf("styx: the Lean oracle crashed on this workload; the implementation was not at fault\n");
     } else if (rc == 6) {
@@ -587,33 +595,16 @@ int run_concurrent(const Options& o, const fs::path& impl, const std::string& sn
                   "legitimate bursts take longer\n");
     } else if (rc == 1 && fs::exists(min_hist)) {
       std::printf("styx: minimal concurrent counterexample (timeline & linearizability diagnosis)\n");
-      std::fflush(stdout);
-      static_cast<void>(run({STYX_LAKE, "exe", "styx-codegen", "--explain-history", o.spec, min_hist.string(),
-                             o.linearize_steps},
-                            lake_dir.string()));
-      std::printf("styx: replay history with %s --replay-history %s --linearize-steps %s\n", bin.c_str(),
-                  min_hist.c_str(), o.linearize_steps.c_str());
+      explain(min_hist);
     } else if (rc == 7) {
       std::printf("styx: concurrent pass exhausted the linearizability step budget (exit 7)\n");
       if (fs::exists(hist_art)) {
         std::printf("styx: concurrent history hitting linearizability step limit (timeline & diagnosis)\n");
-        std::fflush(stdout);
-        static_cast<void>(run({STYX_LAKE, "exe", "styx-codegen", "--explain-history", o.spec, hist_art.string(),
-                               o.linearize_steps},
-                              lake_dir.string()));
-        std::printf("styx: replay history with %s --replay-history %s --linearize-steps %s\n", bin.c_str(),
-                    hist_art.c_str(), o.linearize_steps.c_str());
+        explain(hist_art);
       }
     } else if (rc == 2) {
       std::printf("styx: concurrent pass encountered an oracle or history error (exit 2)\n");
-      if (fs::exists(hist_art)) {
-        std::fflush(stdout);
-        static_cast<void>(run({STYX_LAKE, "exe", "styx-codegen", "--explain-history", o.spec, hist_art.string(),
-                               o.linearize_steps},
-                              lake_dir.string()));
-        std::printf("styx: replay history with %s --replay-history %s --linearize-steps %s\n", bin.c_str(),
-                    hist_art.c_str(), o.linearize_steps.c_str());
-      }
+      if (fs::exists(hist_art)) explain(hist_art);
     }
     const fs::path& replay_work = fs::exists(min_work) ? min_work : work_art;
     if (fs::exists(replay_work)) {

@@ -581,6 +581,13 @@ set_tests_properties(m8_livelock_mutant_caught_and_shrinks PROPERTIES
   FAIL_REGULAR_EXPRESSION "ThreadSanitizer: data race|AddressSanitizer|UndefinedBehaviorSanitizer"
   RUN_SERIAL ON TIMEOUT 600)
 
+add_test(NAME m8_hanging_shrink_candidate_keeps_mismatch COMMAND styx ${STYX_M8_HANG} -D STYX_HANG_SHRINK_MUTANT
+         --threads 4 --runs 200 --max-ops 12 --deadlock-timeout 60 --work ${CMAKE_BINARY_DIR}/m8/hang_shrink)
+set_tests_properties(m8_hanging_shrink_candidate_keeps_mismatch PROPERTIES
+  PASS_REGULAR_EXPRESSION "styx shrink: a shrink candidate hung; finishing the shrink out of process.*styx shrink: exit 1, [0-9]+ ops -> shrunk to [1-3] op\\(s\\).*styx: concurrent pass \\(tsan\\) failed with exit 1.*styx: minimal concurrent counterexample.*verdict: NOT linearizable"
+  FAIL_REGULAR_EXPRESSION "detected a deadlock or hang|ThreadSanitizer: data race|AddressSanitizer|UndefinedBehaviorSanitizer"
+  RUN_SERIAL ON TIMEOUT 600)
+
 add_test(NAME cli_rejects_sched_single_thread COMMAND styx check Styx.RingBuffer.spec --impl x.hpp --type T
          --threads 1 --sched pct)
 set_tests_properties(cli_rejects_sched_single_thread PROPERTIES

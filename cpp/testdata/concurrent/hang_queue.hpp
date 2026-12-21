@@ -117,6 +117,16 @@ class HangQueue {
     if (core_->items.size() >= core_->capacity) return std::unexpected(rb::RingBufferError::full);
     core_->items.push_back(o.value);
     return std::int64_t{0};
+#elif defined(STYX_HANG_SHRINK_MUTANT)
+    const auto bits = static_cast<std::uint64_t>(o.value);
+    const bool wide = bits > 0xFFFFFFFFULL && bits != (std::uint64_t{1} << 63U);
+    if (wide && (bits & 0xFFFFFFFFULL) == 0U) {
+      for (;;) hang_pause();
+    }
+    const std::lock_guard<std::mutex> lock(core_->mu);
+    if (core_->items.size() >= core_->capacity) return std::unexpected(rb::RingBufferError::full);
+    core_->items.push_back(wide ? (o.value ^ 1) : o.value);
+    return std::int64_t{0};
 #else
     std::unique_lock<std::mutex> lock(core_->mu);
     if (core_->items.size() >= core_->capacity) {
