@@ -1247,13 +1247,15 @@ template <class H>
     write_file(scratch, encode_workload(shrunk));
     const int rc = replay_workload_out_of_process(scratch, std::max<std::size_t>(1, shrunk.threads.size()), 8,
                                                   max_steps, deadlock_timeout_ms, false, tmp);
-    const auto hist = rc == code ? read_file(tmp) : std::nullopt;
+    const auto hist = read_file(tmp);
     std::remove(tmp.c_str());
-    if (hist && !hist->empty()) {
-      write_file(min_hist, *hist);
-    } else {
+    if (rc != code) {
       kept = &fallback;
       if (!fallback_hist.empty()) write_file(min_hist, fallback_hist);
+    } else if (hist && !hist->empty()) {
+      write_file(min_hist, *hist);
+    } else {
+      std::remove(min_hist.c_str());
     }
   }
   std::remove(scratch.c_str());
