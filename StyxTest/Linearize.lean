@@ -40,7 +40,7 @@ def isNonLinearizable {Op R O E : Type} : Verdict Op R O E → Bool
   | _ => false
 
 def isUnknown {Op R O E : Type} : Verdict Op R O E → Bool
-  | .unknown => true
+  | .unknown _ => true
   | _ => false
 
 def isMalformed {Op R O E : Type} : Verdict Op R O E → Bool
@@ -448,6 +448,41 @@ def verdictRoundTripOk {Op Response Observable InitErr : Type}
 #guard verdictRoundTripOk (checkHistory errSpec errMismatchHist 1000)
 #guard verdictRoundTripOk (checkHistory regSpec malformedInvGtRet 1000)
 #guard verdictRoundTripOk (checkHistory regSpec mitLinearizable 1)
+#guard verdictRoundTripOk (checkHistory noEqSpec memo7ThreadsIllegal 12)
+#guard verdictRoundTripOk (checkHistory eqOnlySpec memo7ThreadsIllegal 12)
+#guard verdictRoundTripOk (checkHistory regSpec memo7ThreadsIllegal 12)
+
+#guard match checkHistory regSpec memo7ThreadsIllegal 12 with
+  | .unknown d =>
+    d.maxSteps == 12 && d.stepsExecuted == 12 && d.totalOps == 8 &&
+      d.statesVisited > 0 && d.hasStateEq && d.hasStateHash &&
+      d.bestPrefix.size == 7 && d.obsAtPrefix == { val := 1 }
+  | _ => false
+
+#guard match checkHistory eqOnlySpec memo7ThreadsIllegal 12 with
+  | .unknown d =>
+    d.maxSteps == 12 && d.stepsExecuted == 12 && d.totalOps == 8 &&
+      d.statesVisited > 0 && d.hasStateEq && !d.hasStateHash &&
+      d.bestPrefix.size == 7 && d.obsAtPrefix == { val := 1 }
+  | _ => false
+
+#guard match checkHistory noEqSpec memo7ThreadsIllegal 12 with
+  | .unknown d =>
+    d.maxSteps == 12 && d.stepsExecuted == 12 && d.totalOps == 8 &&
+      d.statesVisited == 0 && !d.hasStateEq && !d.hasStateHash &&
+      d.bestPrefix.size == 7 && d.obsAtPrefix == { val := 1 }
+  | _ => false
+
+#guard match checkHistory regSpec mitLinearizable 1 with
+  | .unknown d =>
+    d.maxSteps == 1 && d.stepsExecuted == 1 && d.totalOps == 3 &&
+      d.statesVisited == 1 && d.hasStateEq && d.hasStateHash &&
+      d.bestPrefix.size == 1 && d.obsAtPrefix == { val := 100 }
+  | _ => false
+
+#guard decodeErr (decodeVerdict (Op := RegOp) (Response := Int64) (Observable := RegObs) (InitErr := Unit) [2])
+#guard decodeErr (decodeVerdict (Op := RegOp) (Response := Int64) (Observable := RegObs) (InitErr := Unit)
+  (encodeVerdict (checkHistory regSpec memo7ThreadsIllegal 12) ++ [0]))
 
 #guard verdictHead? (checkHistoryBytes Upstream.SpscQueue.spec ⟨(encodeHistory spscOk).toArray⟩ 1000) == some 0
 #guard (checkHistoryBytes Upstream.SpscQueue.spec ⟨(encodeHistory spscOk).toArray⟩ 1000).map (·.size) == some 37
@@ -455,10 +490,112 @@ def verdictRoundTripOk {Op Response Observable InitErr : Type}
 #guard verdictHead? (checkHistoryRelationalBytes Allocator.spec ⟨(encodeHistory allocOk).toArray⟩ 1000) == some 0
 #guard verdictHead? (checkHistoryRelationalBytes Allocator.spec ⟨(encodeHistory allocOverlapBug).toArray⟩ 1000) == some 1
 
+def seq3Ok : History RegConfig RegOp Int64 RegObs Unit :=
+  { config := { initVal := 0 }
+    outcome := .started { val := 0 }
+      #[ #[ { invTs := 0, retTs := 10, op := .put 11, resp := 0 } ]
+       , #[ { invTs := 11, retTs := 20, op := .put 22, resp := 0 } ]
+       , #[ { invTs := 21, retTs := 30, op := .get, resp := 22 } ] ]
+      { val := 22 } }
+
+#guard isLinearizable (checkHistory regSpec seq3Ok 3)
+#guard isLinearizable (checkHistory noEqSpec seq3Ok 3)
+#guard match checkHistory regSpec seq3Ok 2 with
+  | .unknown d => d.stepsExecuted == 2 && d.totalOps == 3 && d.bestPrefix.size < 3 && d.bestPrefix.size == 2 && d.obsAtPrefix == { val := 22 }
+  | _ => false
+#guard match checkHistory noEqSpec seq3Ok 2 with
+  | .unknown d => d.stepsExecuted == 2 && d.totalOps == 3 && d.bestPrefix.size < 3 && d.bestPrefix.size == 2 && d.obsAtPrefix == { val := 22 }
+  | _ => false
+
+#guard match checkHistory regSpec quiescentObsWrong 2 with
+  | .unknown d => d.stepsExecuted == 2 && d.totalOps == 2 && d.bestPrefix.size == 2 && d.obsAtPrefix == { val := 2 }
+  | _ => false
+#guard match checkHistory regSpec quiescentObsWrong 3 with
+  | .unknown d => d.stepsExecuted == 3 && d.totalOps == 2 && d.bestPrefix.size == 2 && d.obsAtPrefix == { val := 2 }
+  | _ => false
+#guard isQuiescentMismatch (checkHistory regSpec quiescentObsWrong 10)
+
+#guard match checkHistory regSpec nonUniqueDisambiguated 2 with
+  | .unknown d => d.stepsExecuted == 2 && d.totalOps == 2 && d.bestPrefix.size == 2 && d.obsAtPrefix == { val := 2 }
+  | _ => false
+#guard isLinearizable (checkHistory regSpec nonUniqueDisambiguated 4)
+
+def singleQuiescentWrong : History RegConfig RegOp Int64 RegObs Unit :=
+  { config := { initVal := 0 }
+    outcome := .started { val := 0 }
+      #[ #[ { invTs := 0, retTs := 10, op := .put 7, resp := 0 } ] ]
+      { val := 99 } }
+
+#guard isQuiescentMismatch (checkHistory regSpec singleQuiescentWrong 1)
+
+structure HashOnlyState where
+  v : Int64
+  deriving Hashable
+
+def hashOnlySpec : StateMachineSpec RegConfig HashOnlyState RegOp Int64 RegObs Unit where
+  init c := .ok { v := c.initVal }
+  step s op := match op with
+    | .put x => ({ v := x }, 0)
+    | .get => (s, s.v)
+  observe s := { val := s.v }
+  Invariant _ := True
+  inv_init _ _ _ := trivial
+  inv_step _ _ _ := trivial
+  init_ok := ⟨{ initVal := 0 }, { v := 0 }, rfl⟩
+
+#guard match checkHistory hashOnlySpec memo7ThreadsIllegal 12 with
+  | .unknown d =>
+    d.maxSteps == 12 && d.stepsExecuted == 12 && d.totalOps == 8 &&
+      d.statesVisited == 0 && !d.hasStateEq && d.hasStateHash &&
+      d.bestPrefix.size == 7 && d.obsAtPrefix == { val := 1 }
+  | _ => false
+
+def noEqRelSpec : RelationalSpec RegConfig NoEqState RegOp Int64 RegObs Unit where
+  init c := .ok { v := c.initVal }
+  check s op resp := match op with
+    | .put x => if resp == 0 then some { v := x } else none
+    | .get => if resp == s.v then some s else none
+  observe s := { val := s.v }
+  Invariant _ := True
+  inv_init _ _ _ := trivial
+  inv_check _ _ _ _ _ _ := trivial
+  init_ok := ⟨{ initVal := 0 }, { v := 0 }, rfl⟩
+
+def eqOnlyRelSpec : RelationalSpec RegConfig EqOnlyState RegOp Int64 RegObs Unit where
+  init c := .ok { v := c.initVal }
+  check s op resp := match op with
+    | .put x => if resp == 0 then some { v := x } else none
+    | .get => if resp == s.v then some s else none
+  observe s := { val := s.v }
+  Invariant _ := True
+  inv_init _ _ _ := trivial
+  inv_check _ _ _ _ _ _ := trivial
+  init_ok := ⟨{ initVal := 0 }, { v := 0 }, rfl⟩
+
+#guard isLinearizable (checkHistoryRelational noEqRelSpec mitLinearizable 1000)
+#guard isNonLinearizable (checkHistoryRelational noEqRelSpec mitIllegal 1000)
+#guard match checkHistoryRelational noEqRelSpec memo7ThreadsIllegal 12 with
+  | .unknown d =>
+    d.maxSteps == 12 && d.stepsExecuted == 12 && d.totalOps == 8 &&
+      d.statesVisited == 0 && !d.hasStateEq && !d.hasStateHash &&
+      d.bestPrefix.size == 7 && d.obsAtPrefix == { val := 1 }
+  | _ => false
+#guard match checkHistoryRelational eqOnlyRelSpec memo7ThreadsIllegal 12 with
+  | .unknown d =>
+    d.maxSteps == 12 && d.stepsExecuted == 12 && d.totalOps == 8 &&
+      d.statesVisited > 0 && d.hasStateEq && !d.hasStateHash &&
+      d.bestPrefix.size == 7 && d.obsAtPrefix == { val := 1 }
+  | _ => false
+#guard verdictRoundTripOk (checkHistoryRelational noEqRelSpec memo7ThreadsIllegal 12)
+#guard verdictRoundTripOk (checkHistoryRelational eqOnlyRelSpec memo7ThreadsIllegal 12)
+#guard verdictHead? (checkHistoryRelationalBytes noEqRelSpec ⟨(encodeHistory memo7ThreadsIllegal).toArray⟩ 12) == some 2
+
 #styx_audit Styx.Linearize.checkHistory
 #styx_audit Styx.Linearize.checkHistory_sound
 #styx_audit Styx.Linearize.checkHistoryRelational
 #styx_audit Styx.Linearize.checkHistoryRelational_sound
+#styx_audit Styx.Linearize.checkHistoryBytes
+#styx_audit Styx.Linearize.checkHistoryRelationalBytes
 #styx_audit Styx.Linearize.decodeHistory_encodeHistory
 #styx_audit Styx.Linearize.decodeVerdict_encodeVerdict
 #styx_audit Styx.Allocator.spec

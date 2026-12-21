@@ -1,10 +1,13 @@
 #include "allocator_harness.hpp"
+#include "styx_check.hpp"
 #include "styx_ffi_bridge.h"
 
 #include <array>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <span>
+#include <string_view>
 #include <vector>
 
 namespace {
@@ -86,6 +89,66 @@ int main() try {
     expect(rop.has_value() && *rop == al::Op{al::OpAlloc{16, 8}}, "relational ready op matches");
     expect(ract.has_value() && *ract == al::spec::Response{8}, "relational ready actual matches");
     expect(rexp.has_value() && !rexp->has_value() && cur.at_end(), "relational ready expected is none");
+  }
+  expect(styx::check::kDeadlock == 6, "kDeadlock exit code is 6");
+  expect(!styx::check::is_in_process_shrinkable(styx::check::kDeadlock), "kDeadlock is not in-process shrinkable");
+  expect(std::string_view(styx::check::verdict_name(styx::check::kDeadlock)) == "deadlock or hang",
+         "kDeadlock verdict name matches");
+  expect(styx::check::kUnknown == 7, "kUnknown exit code is 7");
+  expect(!styx::check::is_in_process_shrinkable(styx::check::kUnknown), "kUnknown is not in-process shrinkable");
+  expect(std::string_view(styx::check::verdict_name(styx::check::kUnknown)) == "linearizability step budget exhausted",
+         "kUnknown verdict name matches");
+  {
+    styx::check::LinearizeCallResult<al::Harness> bad_tag2;
+    bad_tag2.status = STYX_OK;
+    bad_tag2.verdict_tag = 2U;
+    bad_tag2.payload = {2};
+    styx::check::ConcurrentOutcome<al::Harness> out_bad;
+    styx::check::apply_linearize_result(out_bad, bad_tag2);
+    expect(out_bad.code == styx::check::kOracleError && !out_bad.unknown && !out_bad.unknown_detail.has_value(),
+           "apply_linearize_result rejects malformed tag-2 payload");
+  }
+  len = out.size();
+  expect(styx_oracle_linearize(ok_hist.data(), ok_hist.size(), 1, out.data(), &len) == STYX_OK && len > 1 &&
+             out[0] == 2,
+         "relational linearize returns unknown at max_steps=1");
+  {
+    const auto span = std::span<const std::uint8_t>(out.data(), len);
+    const auto unk = styx::check::decode_unknown_detail<al::Harness>(span);
+    expect(unk.has_value() && unk->max_steps == 1 && unk->steps_executed == 1 && unk->total_ops == 2 &&
+               unk->states_visited == 1 && unk->has_state_eq && unk->has_state_hash && unk->best_prefix.size() == 1 &&
+               unk->best_prefix[0].tid == 0 && unk->best_prefix[0].seq == 0 &&
+               unk->obs_at_prefix == al::Observable{1, 16},
+           "decode_unknown_detail decodes all fields");
+    expect(!styx::check::decode_unknown_detail<al::Harness>(span.subspan(0, len - 1)).has_value(),
+           "decode_unknown_detail rejects truncated payload");
+    std::vector<std::uint8_t> with_trailing(span.begin(), span.end());
+    with_trailing.push_back(0);
+    expect(!styx::check::decode_unknown_detail<al::Harness>(with_trailing).has_value(),
+           "decode_unknown_detail rejects trailing bytes");
+    if (unk) {
+      expect(styx::check::format_op_refs(unk->best_prefix) == "T0#0", "format_op_refs formats prefix");
+      expect(styx::check::format_op_refs({}) == "(empty)", "format_op_refs formats empty");
+      auto d00 = *unk;
+      d00.has_state_eq = false;
+      d00.has_state_hash = false;
+      expect(styx::check::memoization_status(d00).find("add deriving BEq, Hashable to State") != std::string::npos,
+             "memoization_status handles !eq !hash");
+      auto d01 = *unk;
+      d01.has_state_eq = false;
+      d01.has_state_hash = true;
+      expect(styx::check::memoization_status(d01).find("add deriving BEq to State") != std::string::npos,
+             "memoization_status handles !eq hash");
+      auto d10 = *unk;
+      d10.has_state_eq = true;
+      d10.has_state_hash = false;
+      expect(styx::check::memoization_status(d10) ==
+                 "WEAK HASH (State has BEq but lacks Hashable — falling back to observe() hash; add deriving "
+                 "Hashable to State) (1 distinct (pos, state) state(s) visited)",
+             "memoization_status handles eq !hash");
+      expect(styx::check::memoization_status(*unk) == "enabled (1 distinct (pos, state) state(s) visited)",
+             "memoization_status handles eq hash");
+    }
   }
   if (g_failures != 0) {
     std::fprintf(stderr, "styx allocator abi: %d failure(s)\n", g_failures);

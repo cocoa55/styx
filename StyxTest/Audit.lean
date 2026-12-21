@@ -4,6 +4,8 @@ import Styx.Audit
 #styx_audit Styx.RingBuffer.spec
 #styx_audit Styx.OrderBook.spec
 #styx_audit Styx.Allocator.spec
+#styx_audit Styx.Upstream.MpmcQueue.spec
+#styx_audit Styx.Upstream.ReaderWriterQueue.spec
 #styx_audit Styx.RingBuffer.observe_faithful
 #styx_audit Styx.Lcg.iter_add
 #styx_audit Styx.WireCodec.decodeBytes_encodeBytes

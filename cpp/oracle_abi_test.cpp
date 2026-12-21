@@ -271,9 +271,29 @@ int main() try {
            "initObsMismatch payload matches");
   }
   len = lin_out.size();
-  expect(styx_oracle_linearize(hist_ok.data(), hist_ok.size(), 1, lin_out.data(), &len) == STYX_OK && len == 1 &&
+  expect(styx_oracle_linearize(hist_ok.data(), hist_ok.size(), 1, lin_out.data(), &len) == STYX_OK && len > 39 &&
              lin_out[0] == 2,
          "linearize fuel exhausted returns unknown");
+  {
+    styx::ByteCursor cur(std::span<const std::uint8_t>(lin_out.data() + 1, len - 1));
+    const auto u_max = styx::Codec<std::uint64_t>::decode(cur);
+    const auto u_exec = styx::Codec<std::uint64_t>::decode(cur);
+    const auto u_vis = styx::Codec<std::uint64_t>::decode(cur);
+    const auto u_tot = styx::Codec<std::uint64_t>::decode(cur);
+    const auto u_eq = styx::Codec<bool>::decode(cur);
+    const auto u_hash = styx::Codec<bool>::decode(cur);
+    const auto u_plen = styx::Codec<std::uint32_t>::decode(cur);
+    const auto u_ptid = styx::Codec<std::uint32_t>::decode(cur);
+    const auto u_pseq = styx::Codec<std::uint32_t>::decode(cur);
+    const auto u_obs = styx::Codec<rb::Observable>::decode(cur);
+    expect(u_max.has_value() && *u_max == 1 && u_exec.has_value() && *u_exec == 1 && u_vis.has_value() && *u_vis == 1 &&
+               u_tot.has_value() && *u_tot == 4,
+           "unknown detail counts match");
+    expect(u_eq.has_value() && *u_eq && u_hash.has_value() && *u_hash, "unknown detail memoization flags match");
+    expect(u_plen.has_value() && *u_plen == 1 && u_ptid.has_value() && *u_ptid == 0 && u_pseq.has_value() &&
+               *u_pseq == 0 && u_obs.has_value() && *u_obs == rb::Observable{1, 2} && cur.at_end(),
+           "unknown detail prefix and obsAtPrefix match");
+  }
   len = lin_out.size();
   expect(styx_oracle_linearize(hist_malformed.data(), hist_malformed.size(), 10000, lin_out.data(), &len) == STYX_OK &&
              len > 5 && lin_out[0] == 3,
