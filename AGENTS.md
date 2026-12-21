@@ -17,3 +17,4 @@ See `VISION.md` for goals and roadmap; pick from it once all milestones are chec
 - [x] **M5:** `String`/`ByteArray`/`List`/`Array` codecs with proved round-trip law, out-of-tree spec modules, `@[cpp_range]` config bounds.
 - [x] **M6:** `RelationalSpec` checker oracle (`Allocator`), default `hybrid` PRNG + `libFuzzer`, white-box `check_invariants()`, and `--forbid-allocs`.
 - [x] **M7:** Concurrent linearizability checking (`--threads N`, Lean-native frontier WGL `Styx/Linearize.lean` with proved witness soundness, dual TSan + ASan/UBSan passes, concurrent 4-phase shrinker, `--explain-history` timeline).
+- [x] **M8:** Concurrent hang and schedule coverage (deadlock watchdog exit 6, PCT `--sched` with shrinkable change points, unknown verdict exit 7 with memoization diagnostics, unmodified `MPMCQueue` and `readerwriterqueue` checks).

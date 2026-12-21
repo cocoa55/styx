@@ -84,7 +84,6 @@ enum class SchedPolicy : std::uint8_t { Portfolio = 0, Pct = 1, Contention = 2 }
 
 struct SchedulePlan {
   SchedMode mode = SchedMode::Contention;
-  std::uint8_t pct_depth = 0;
   std::vector<std::uint8_t> init_priority;
   std::vector<std::uint32_t> change_points;
 };
@@ -142,7 +141,6 @@ template <class R>
           : static_cast<std::uint8_t>(
                 1U + (rng.next_u64() % static_cast<std::uint64_t>(std::max<std::uint8_t>(1U, max_depth))));
   const std::size_t count = std::min<std::size_t>({static_cast<std::size_t>(chosen_d), max_points, 64U});
-  plan.pct_depth = static_cast<std::uint8_t>(count);
   if (count > 0U) {
     plan.change_points.reserve(count);
     for (std::size_t i = max_points - count; i < max_points; ++i) {
@@ -169,7 +167,6 @@ template <class H>
     for (const auto& op : ops) append(out, op);
   }
   append(out, static_cast<std::uint8_t>(w.sched.mode));
-  append(out, w.sched.pct_depth);
   append(out, static_cast<std::uint32_t>(w.sched.init_priority.size()));
   for (const std::uint8_t p : w.sched.init_priority) append(out, p);
   append(out, static_cast<std::uint32_t>(w.sched.change_points.size()));
@@ -203,34 +200,22 @@ template <class H>
   const auto mode_raw = Codec<std::uint8_t>::decode(in);
   if (!mode_raw || *mode_raw > 2U) return std::nullopt;
   w.sched.mode = static_cast<SchedMode>(*mode_raw);
-  const auto pct_depth = Codec<std::uint8_t>::decode(in);
-  if (!pct_depth) return std::nullopt;
-  w.sched.pct_depth = *pct_depth;
   const auto prio_len = Codec<std::uint32_t>::decode(in);
   if (!prio_len || (*prio_len != 0U && *prio_len != *n_threads)) return std::nullopt;
-  if (*prio_len == 0U) {
-    if (w.sched.mode != SchedMode::Contention) {
-      w.sched.init_priority.reserve(*n_threads);
-      for (std::uint32_t t = 0; t < *n_threads; ++t) {
-        w.sched.init_priority.push_back(static_cast<std::uint8_t>(t));
-      }
-    }
-  } else {
-    w.sched.init_priority.reserve(*prio_len);
-    std::array<bool, 64> seen{};
-    for (std::uint32_t i = 0; i < *prio_len; ++i) {
-      const auto p = Codec<std::uint8_t>::decode(in);
-      if (!p || *p >= *n_threads || seen[*p]) return std::nullopt;
-      seen[*p] = true;
-      w.sched.init_priority.push_back(*p);
-    }
+  w.sched.init_priority.reserve(*prio_len);
+  std::array<bool, 64> seen{};
+  for (std::uint32_t i = 0; i < *prio_len; ++i) {
+    const auto p = Codec<std::uint8_t>::decode(in);
+    if (!p || *p >= *n_threads || seen[*p]) return std::nullopt;
+    seen[*p] = true;
+    w.sched.init_priority.push_back(*p);
   }
   const auto cp_len = Codec<std::uint32_t>::decode(in);
   if (!cp_len || *cp_len > 64U) return std::nullopt;
   w.sched.change_points.reserve(*cp_len);
   for (std::uint32_t i = 0; i < *cp_len; ++i) {
     const auto cp = Codec<std::uint32_t>::decode(in);
-    if (!cp) return std::nullopt;
+    if (!cp || (!w.sched.change_points.empty() && *cp <= w.sched.change_points.back())) return std::nullopt;
     w.sched.change_points.push_back(*cp);
   }
   if (!in.at_end()) return std::nullopt;
@@ -561,6 +546,14 @@ class WorkerPool {
   WorkerPool(const WorkerPool&) = delete;
   WorkerPool& operator=(const WorkerPool&) = delete;
 
+  using HangHandler = void (*)(void*);
+
+  void set_hang_handler(HangHandler handler, void* ctx) noexcept {
+    const std::lock_guard<std::mutex> lock(watchdog_mu_);
+    hang_handler_ = handler;
+    hang_ctx_ = ctx;
+  }
+
   ~WorkerPool() {
     {
       const std::lock_guard<std::mutex> lock(watchdog_mu_);
@@ -805,6 +798,13 @@ class WorkerPool {
   [[noreturn]] void report_hang_and_exit(std::chrono::steady_clock::time_point now,
                                          std::chrono::steady_clock::time_point burst_start,
                                          std::chrono::steady_clock::time_point last_progress_time) const noexcept {
+    if (hang_handler_ != nullptr) {
+      try {
+        hang_handler_(hang_ctx_);
+      } catch (...) {
+        std::fputs("styx shrink: out-of-process shrink failed\n", stderr);
+      }
+    }
     const auto stall_ms = std::max<std::int64_t>(
         0, std::chrono::duration_cast<std::chrono::milliseconds>(now - last_progress_time).count());
     const auto total_ms = std::max<std::int64_t>(
@@ -950,29 +950,36 @@ class WorkerPool {
     if (active_mode_ == SchedMode::Contention) return;
     if (tid >= pool_threads_ || intra_preempts_[tid] >= kMaxIntraPreempts) return;
     ++intra_preempts_[tid];
-    schedule_point(tid, true);
+    schedule_point(tid);
   }
 
-  void schedule_point(std::size_t tid, bool intra_op) noexcept {
-    static_cast<void>(intra_op);
+  struct TopRunnable {
+    std::size_t tid;
+    std::uint32_t rank;
+    std::size_t runnable;
+  };
+
+  [[nodiscard]] TopRunnable top_runnable() const noexcept {
+    TopRunnable top{active_threads_, std::numeric_limits<std::uint32_t>::max(), 0};
+    for (std::size_t t = 0; t < active_threads_; ++t) {
+      if (thread_runnable_[t].load(std::memory_order_relaxed) != 1U) continue;
+      ++top.runnable;
+      const std::uint32_t r = prio_rank_[t].load(std::memory_order_relaxed);
+      if (r < top.rank) {
+        top.rank = r;
+        top.tid = t;
+      }
+    }
+    return top;
+  }
+
+  void schedule_point(std::size_t tid) noexcept {
     if (active_mode_ == SchedMode::Contention) return;
     thread_runnable_[tid].store(1U, std::memory_order_relaxed);
 
     if (active_mode_ == SchedMode::FuzzPctDelay) {
       const std::uint32_t my_rank = prio_rank_[tid].load(std::memory_order_relaxed);
-      std::size_t best_tid = active_threads_;
-      std::uint32_t best_rank = std::numeric_limits<std::uint32_t>::max();
-      std::size_t runnable_count = 0;
-      for (std::size_t t = 0; t < active_threads_; ++t) {
-        if (thread_runnable_[t].load(std::memory_order_relaxed) == 1U) {
-          ++runnable_count;
-          const std::uint32_t r = prio_rank_[t].load(std::memory_order_relaxed);
-          if (r < best_rank) {
-            best_rank = r;
-            best_tid = t;
-          }
-        }
-      }
+      const auto [best_tid, best_rank, runnable_count] = top_runnable();
       std::uint32_t eff_rank = my_rank;
       bool changed = false;
       if (runnable_count >= 2U && best_tid == tid) {
@@ -1003,19 +1010,7 @@ class WorkerPool {
       if (thread_runnable_[tid].load(std::memory_order_relaxed) != 1U) {
         thread_runnable_[tid].store(1U, std::memory_order_relaxed);
       }
-      std::size_t best_tid = active_threads_;
-      std::uint32_t best_rank = std::numeric_limits<std::uint32_t>::max();
-      std::size_t runnable_count = 0;
-      for (std::size_t t = 0; t < active_threads_; ++t) {
-        if (thread_runnable_[t].load(std::memory_order_relaxed) == 1U) {
-          ++runnable_count;
-          const std::uint32_t r = prio_rank_[t].load(std::memory_order_relaxed);
-          if (r < best_rank) {
-            best_rank = r;
-            best_tid = t;
-          }
-        }
-      }
+      const auto [best_tid, best_rank, runnable_count] = top_runnable();
       if (best_tid >= active_threads_) continue;
       if (best_tid == tid) {
         if (runnable_count <= 1U) return;
@@ -1066,7 +1061,7 @@ class WorkerPool {
     if (active_mode_ == SchedMode::Contention) {
       apply_jitter(rng, skew_shift);
     } else {
-      schedule_point(tid, false);
+      schedule_point(tid);
     }
     std::uint64_t inv = now_offset_ns();
     if (inv < prev_ret) inv = prev_ret;
@@ -1191,12 +1186,15 @@ class WorkerPool {
   std::chrono::steady_clock::time_point burst_start_{};
   std::vector<std::thread> workers_;
   std::thread watchdog_thread_;
+  HangHandler hang_handler_ = nullptr;
+  void* hang_ctx_ = nullptr;
 };
 
 [[nodiscard]] inline int replay_workload_out_of_process(const std::string& path, std::size_t num_threads,
                                                         std::size_t retries, std::uint64_t max_steps,
                                                         std::uint64_t deadlock_timeout_ms,
-                                                        bool hang_check_only = false) {
+                                                        bool hang_check_only = false,
+                                                        const std::string& history_out = "") {
   posix_spawn_file_actions_t actions{};
   posix_spawn_file_actions_init(&actions);
   posix_spawn_file_actions_addopen(&actions, STDOUT_FILENO, "/dev/null", O_WRONLY, 0);
@@ -1213,10 +1211,16 @@ class WorkerPool {
   std::string f_timeout = "--deadlock-timeout";
   std::string a_timeout = std::to_string(deadlock_timeout_ms);
   std::string f_hang_only = "--hang-check-only";
+  std::string f_hist = "--history-out";
+  std::string a_hist = history_out;
   std::vector<char*> argv{self.data(),   f_replay.data(),  a_path.data(),   f_threads.data(), a_threads.data(),
                           f_retries.data(), a_retries.data(), f_steps.data(), a_steps.data(), f_timeout.data(),
                           a_timeout.data()};
   if (hang_check_only) argv.push_back(f_hang_only.data());
+  if (!history_out.empty()) {
+    argv.push_back(f_hist.data());
+    argv.push_back(a_hist.data());
+  }
   argv.push_back(nullptr);
   pid_t pid = 0;
   const int rc = posix_spawn(&pid, self.c_str(), &actions, nullptr, argv.data(), environ);
@@ -1226,6 +1230,35 @@ class WorkerPool {
   if (waitpid(pid, &status, 0) != pid) return -1;
   if (WIFEXITED(status)) return WEXITSTATUS(status);
   return 128 + WTERMSIG(status);
+}
+
+template <class H>
+[[nodiscard]] const ConcurrentWorkload<H>& write_shrink_outputs(const ConcurrentWorkload<H>& shrunk,
+                                                                const ConcurrentWorkload<H>& fallback,
+                                                                const Bytes& fallback_hist, int code,
+                                                                const std::string& scratch,
+                                                                const std::string& min_work,
+                                                                const std::string& min_hist, std::uint64_t max_steps,
+                                                                std::uint64_t deadlock_timeout_ms) {
+  const ConcurrentWorkload<H>* kept = &shrunk;
+  if (!min_hist.empty() && is_in_process_shrinkable(code)) {
+    const std::string tmp = min_hist + ".candidate";
+    std::remove(tmp.c_str());
+    write_file(scratch, encode_workload(shrunk));
+    const int rc = replay_workload_out_of_process(scratch, std::max<std::size_t>(1, shrunk.threads.size()), 8,
+                                                  max_steps, deadlock_timeout_ms, false, tmp);
+    const auto hist = rc == code ? read_file(tmp) : std::nullopt;
+    std::remove(tmp.c_str());
+    if (hist && !hist->empty()) {
+      write_file(min_hist, *hist);
+    } else {
+      kept = &fallback;
+      if (!fallback_hist.empty()) write_file(min_hist, fallback_hist);
+    }
+  }
+  std::remove(scratch.c_str());
+  if (!min_work.empty()) write_file(min_work, encode_workload(*kept));
+  return *kept;
 }
 
 template <class H, class Impl>
@@ -1245,9 +1278,23 @@ class ConcurrentShrinker {
         pool_(pool),
         sched_policy_(sched_policy),
         pct_depth_(pct_depth),
-        start_time_(std::chrono::steady_clock::now()) {}
+        start_time_(std::chrono::steady_clock::now()),
+        initial_ops_(best_.total_ops()) {}
+
+  void set_outputs(std::string min_work, std::string min_hist) {
+    min_work_ = std::move(min_work);
+    min_hist_ = std::move(min_hist);
+  }
 
   [[nodiscard]] const ConcurrentWorkload<H>& run() {
+    struct HangHandlerGuard {
+      WorkerPool<H, Impl>* pool;
+      ~HangHandlerGuard() {
+        if (pool != nullptr) pool->set_hang_handler(nullptr, nullptr);
+      }
+    };
+    if (pool_ != nullptr) pool_->set_hang_handler(&ConcurrentShrinker::on_candidate_hang, this);
+    const HangHandlerGuard hang_guard{pool_};
     for (int round = 0; round < 3 && !budget_exhausted(); ++round) {
       const Bytes before = encode_workload(best_);
       phase_ddmin();
@@ -1265,25 +1312,27 @@ class ConcurrentShrinker {
   [[nodiscard]] std::size_t candidates() const noexcept { return tried_; }
 
  private:
+  static void on_candidate_hang(void* ctx) { static_cast<ConcurrentShrinker*>(ctx)->finish_out_of_process(); }
+
+  [[noreturn]] void finish_out_of_process() {
+    std::printf("styx shrink: a shrink candidate hung; finishing the shrink out of process\n");
+    std::fflush(stdout);
+    ConcurrentShrinker rest(best_, best_hist_, code_, pool_threads_, max_steps_, deadlock_timeout_ms_, scratch_,
+                            nullptr, sched_policy_, pct_depth_);
+    const ConcurrentWorkload<H>& kept = write_shrink_outputs(rest.run(), best_, best_hist_, code_, scratch_, min_work_,
+                                                             min_hist_, max_steps_, deadlock_timeout_ms_);
+    std::printf("styx shrink: exit %d, %zu ops -> shrunk to %zu op(s) across %zu thread(s) after %zu candidates\n",
+                code_, initial_ops_, kept.total_ops(), kept.threads.size(), tried_ + rest.candidates());
+    std::fflush(stdout);
+    std::fflush(stderr);
+    ::_exit(code_);
+  }
+
   [[nodiscard]] bool budget_exhausted() const noexcept {
-    if (is_in_process_shrinkable(code_)) return tried_ >= 400;
+    if (pool_ != nullptr) return tried_ >= 400;
     const auto elapsed = std::chrono::steady_clock::now() - start_time_;
     const auto max_time = code_ == kDeadlock ? std::chrono::seconds(60) : std::chrono::seconds(20);
     return tried_ >= 120 || elapsed >= max_time;
-  }
-
-  [[nodiscard]] static std::vector<std::uint32_t> prune_change_points(const std::vector<std::uint32_t>& cps,
-                                                                      std::size_t cand_ops) {
-    const std::size_t limit = std::max<std::size_t>(cand_ops * 4U, 8U);
-    std::vector<std::uint32_t> out;
-    out.reserve(cps.size());
-    for (const std::uint32_t cp : cps) {
-      if (static_cast<std::size_t>(cp) < limit && std::find(out.begin(), out.end(), cp) == out.end()) {
-        out.push_back(cp);
-      }
-    }
-    std::sort(out.begin(), out.end());
-    return out;
   }
 
   [[nodiscard]] static std::vector<std::uint32_t> shift_change_points(const std::vector<std::uint32_t>& cps,
@@ -1299,30 +1348,44 @@ class ConcurrentShrinker {
     return out;
   }
 
+  [[nodiscard]] static std::vector<SchedulePlan> shifted_schedules(const SchedulePlan& sched, std::size_t removed) {
+    std::vector<SchedulePlan> out;
+    if (sched.mode != SchedMode::PctPriority || removed == 0U || sched.change_points.empty()) return out;
+    for (const std::size_t delta : {removed, removed * 2U}) {
+      SchedulePlan plan = sched;
+      plan.change_points = shift_change_points(sched.change_points, delta);
+      out.push_back(std::move(plan));
+    }
+    return out;
+  }
+
+  bool try_out_of_process(ConcurrentWorkload<H>& cand) {
+    write_file(scratch_, encode_workload(cand));
+    if (replay_workload_out_of_process(scratch_, std::max<std::size_t>(1, cand.threads.size()), 8, max_steps_,
+                                       deadlock_timeout_ms_, code_ == kDeadlock) != code_) {
+      return false;
+    }
+    best_ = std::move(cand);
+    return true;
+  }
+
   bool accept(ConcurrentWorkload<H> cand, bool allow_reschedule = true) {
     if (budget_exhausted()) return false;
     ++tried_;
     const std::size_t best_ops = best_.total_ops();
     const std::size_t cand_ops = cand.total_ops();
     const std::size_t removed = best_ops > cand_ops ? best_ops - cand_ops : 0U;
-    const std::vector<std::uint32_t> orig_cps = cand.sched.change_points;
-    if (removed > 0U && cand.sched.mode != SchedMode::Contention) {
-      cand.sched.change_points = prune_change_points(orig_cps, cand_ops);
-      cand.sched.pct_depth = static_cast<std::uint8_t>(cand.sched.change_points.size());
-    }
-    if (is_in_process_shrinkable(code_) && pool_ != nullptr) {
+    const std::vector<SchedulePlan> shifts =
+        allow_reschedule ? shifted_schedules(cand.sched, removed) : std::vector<SchedulePlan>{};
+    if (pool_ != nullptr) {
       SplitMix64 retry_rng(cand.burst_seed ^ 0x517cc1b727220a95ULL);
       const std::size_t max_tries = allow_reschedule ? 24U : 4U;
       for (std::size_t r = 0; r < max_tries; ++r) {
         ConcurrentWorkload<H> trial = cand;
         const std::uint64_t bseed = r == 0U ? cand.burst_seed : retry_rng.next_u64();
         if (allow_reschedule && r > 0U) {
-          if (r == 1U && cand.sched.mode == SchedMode::PctPriority && removed > 0U && !orig_cps.empty()) {
-            trial.sched.change_points = prune_change_points(shift_change_points(orig_cps, removed), cand_ops);
-            trial.sched.pct_depth = static_cast<std::uint8_t>(trial.sched.change_points.size());
-          } else if (r == 2U && cand.sched.mode == SchedMode::PctPriority && removed > 0U && !orig_cps.empty()) {
-            trial.sched.change_points = prune_change_points(shift_change_points(orig_cps, removed * 2U), cand_ops);
-            trial.sched.pct_depth = static_cast<std::uint8_t>(trial.sched.change_points.size());
+          if (r <= shifts.size()) {
+            trial.sched = shifts[r - 1U];
           } else if (r >= 3U) {
             trial.sched = make_schedule_plan(retry_rng, std::max<std::size_t>(1U, cand.threads.size()), cand_ops,
                                              sched_policy_, pct_depth_);
@@ -1338,36 +1401,13 @@ class ConcurrentShrinker {
       }
       return false;
     }
-    write_file(scratch_, encode_workload(cand));
-    if (replay_workload_out_of_process(scratch_, std::max<std::size_t>(1, cand.threads.size()), 8, max_steps_,
-                                       deadlock_timeout_ms_, code_ == kDeadlock) == code_) {
-      best_ = std::move(cand);
-      return true;
-    }
-    if (allow_reschedule && cand.sched.mode == SchedMode::PctPriority && removed > 0U && !orig_cps.empty()) {
+    if (try_out_of_process(cand)) return true;
+    for (std::size_t i = 0; i < shifts.size(); ++i) {
+      if (shifts[i].change_points == cand.sched.change_points) continue;
+      if (i > 0U && shifts[i].change_points == shifts[i - 1U].change_points) continue;
       ConcurrentWorkload<H> shifted = cand;
-      shifted.sched.change_points = prune_change_points(shift_change_points(orig_cps, removed), cand_ops);
-      shifted.sched.pct_depth = static_cast<std::uint8_t>(shifted.sched.change_points.size());
-      if (shifted.sched.change_points != cand.sched.change_points) {
-        write_file(scratch_, encode_workload(shifted));
-        if (replay_workload_out_of_process(scratch_, std::max<std::size_t>(1, shifted.threads.size()), 8, max_steps_,
-                                           deadlock_timeout_ms_, code_ == kDeadlock) == code_) {
-          best_ = std::move(shifted);
-          return true;
-        }
-      }
-      ConcurrentWorkload<H> shifted2 = cand;
-      shifted2.sched.change_points = prune_change_points(shift_change_points(orig_cps, removed * 2U), cand_ops);
-      shifted2.sched.pct_depth = static_cast<std::uint8_t>(shifted2.sched.change_points.size());
-      if (shifted2.sched.change_points != cand.sched.change_points &&
-          shifted2.sched.change_points != shifted.sched.change_points) {
-        write_file(scratch_, encode_workload(shifted2));
-        if (replay_workload_out_of_process(scratch_, std::max<std::size_t>(1, shifted2.threads.size()), 8, max_steps_,
-                                           deadlock_timeout_ms_, code_ == kDeadlock) == code_) {
-          best_ = std::move(shifted2);
-          return true;
-        }
-      }
+      shifted.sched = shifts[i];
+      if (try_out_of_process(shifted)) return true;
     }
     return false;
   }
@@ -1520,13 +1560,11 @@ class ConcurrentShrinker {
     if (best_.sched.change_points.size() > 1U && !budget_exhausted()) {
       ConcurrentWorkload<H> w = best_;
       w.sched.change_points.clear();
-      w.sched.pct_depth = 0;
       static_cast<void>(accept(std::move(w), false));
     }
     for (std::size_t i = best_.sched.change_points.size(); i-- > 0U && !budget_exhausted();) {
       ConcurrentWorkload<H> w = best_;
       w.sched.change_points.erase(w.sched.change_points.begin() + static_cast<std::ptrdiff_t>(i));
-      w.sched.pct_depth = static_cast<std::uint8_t>(w.sched.change_points.size());
       static_cast<void>(accept(std::move(w), false));
     }
     for (std::size_t i = 0; i < best_.sched.change_points.size() && !budget_exhausted(); ++i) {
@@ -1591,6 +1629,9 @@ class ConcurrentShrinker {
   SchedPolicy sched_policy_;
   std::uint8_t pct_depth_;
   std::chrono::steady_clock::time_point start_time_;
+  std::size_t initial_ops_;
+  std::string min_work_;
+  std::string min_hist_;
   std::size_t tried_ = 0;
 };
 
@@ -1707,36 +1748,13 @@ int shrink_workload_and_report(const std::string& work_path, const std::string& 
     std::remove(scratch.c_str());
     return code == kOracleError || code == kUnknown || code == kUsage ? code : kMismatch;
   }
-  ConcurrentWorkload<H> seed_orig = *orig;
-  std::unique_ptr<WorkerPool<H, Impl>> pool;
-  Bytes init_hist;
-  if (is_in_process_shrinkable(code)) {
-    pool = std::make_unique<WorkerPool<H, Impl>>(threads, deadlock_timeout_ms);
-    SplitMix64 retry_rng(orig->burst_seed ^ 0x517cc1b727220a95ULL);
-    for (std::size_t r = 0; r < 24; ++r) {
-      ConcurrentWorkload<H> trial = *orig;
-      const std::uint64_t bseed = r == 0 ? orig->burst_seed : retry_rng.next_u64();
-      if (r >= 4U) {
-        trial.sched = make_schedule_plan(retry_rng, std::max<std::size_t>(1U, orig->threads.size()),
-                                         orig->total_ops(), sched_policy, pct_depth);
-      }
-      const auto out = pool->execute(trial, bseed, max_steps, "");
-      if (out.code == code) {
-        seed_orig.burst_seed = bseed;
-        seed_orig.sched = std::move(trial.sched);
-        if (!out.history.empty()) init_hist = out.history;
-        break;
-      }
-    }
-  }
-  ConcurrentShrinker<H, Impl> shrinker(seed_orig, init_hist, code, threads, max_steps, deadlock_timeout_ms, scratch,
-                                       pool.get(), sched_policy, pct_depth);
+  ConcurrentShrinker<H, Impl> shrinker(*orig, Bytes{}, code, threads, max_steps, deadlock_timeout_ms, scratch, nullptr,
+                                       sched_policy, pct_depth);
   const ConcurrentWorkload<H>& best = shrinker.run();
-  write_file(min_work, encode_workload(best));
-  if (!history_out.empty() && !shrinker.best_history().empty()) write_file(history_out, shrinker.best_history());
-  std::remove(scratch.c_str());
+  const ConcurrentWorkload<H>& kept = write_shrink_outputs(best, *orig, Bytes{}, code, scratch, min_work, history_out,
+                                                           max_steps, deadlock_timeout_ms);
   std::printf("styx shrink: exit %d, %zu ops -> shrunk to %zu op(s) across %zu thread(s) after %zu candidates\n", code,
-              orig->total_ops(), best.total_ops(), best.threads.size(), shrinker.candidates());
+              orig->total_ops(), kept.total_ops(), kept.threads.size(), shrinker.candidates());
   return code;
 }
 
@@ -1809,6 +1827,7 @@ int run_concurrent_check(std::uint64_t seed, std::uint64_t runs, std::uint64_t m
     const std::string scratch = work_path.empty() ? "styx-concurrent.candidate" : (work_path + ".candidate");
     ConcurrentShrinker<H, Impl> shrinker(*w, out.history, out.code, num_threads, max_steps, deadlock_timeout_ms,
                                          scratch, &pool, sched_policy, pct_depth);
+    shrinker.set_outputs(min_work, min_hist);
     const ConcurrentWorkload<H>& best = shrinker.run();
     if (!min_work.empty()) write_file(min_work, encode_workload(best));
     if (!min_hist.empty() && !shrinker.best_history().empty()) write_file(min_hist, shrinker.best_history());
