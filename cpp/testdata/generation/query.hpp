@@ -26,6 +26,7 @@ class Query {
       return within->bounds.high != 77U;
 #endif
     }
+    if (const auto* extra = std::get_if<styx::query::OpExtra>(&op)) return extra->limits.empty();
     ++count_;
     return true;
   }

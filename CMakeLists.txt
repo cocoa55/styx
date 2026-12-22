@@ -357,6 +357,11 @@ add_test(NAME m3_diff_ignores_silent_spec COMMAND styx check Gap.spec
          --type styx_test::Gap --impl-b ${PROJECT_SOURCE_DIR}/cpp/testdata/spec_silent/gap_zero.hpp --type-b styx_test::GapZero
          --runs 200 --work ${CMAKE_BINARY_DIR}/m3/gap_diff)
 set_tests_properties(m3_diff_ignores_silent_spec PROPERTIES PASS_REGULAR_EXPRESSION "A breaks the spec, B matches the spec")
+add_test(NAME m3_silent_spec_catches_bug_met_while_shrinking COMMAND styx check Limit.spec
+         --spec-root ${PROJECT_SOURCE_DIR}/cpp/testdata/spec_silent --impl ${PROJECT_SOURCE_DIR}/cpp/testdata/spec_silent/limit.hpp
+         --type styx_test::Limit --backend prng --runs 200 --work ${CMAKE_BINARY_DIR}/m3/silent_limit)
+set_tests_properties(m3_silent_spec_catches_bug_met_while_shrinking PROPERTIES
+  PASS_REGULAR_EXPRESSION "gate 4/4 differential fuzz: FAILED.*op 1  Op.seek 33554432")
 add_test(NAME m3_silent_spec_still_catches_crash COMMAND styx check Gap.spec --spec-root ${PROJECT_SOURCE_DIR}/cpp/testdata/spec_silent --impl ${PROJECT_SOURCE_DIR}/cpp/testdata/spec_silent/gap.hpp --type styx_test::Gap --backend prng --runs 2000 -D GAP_CRASH_MUTANT
          --work ${CMAKE_BINARY_DIR}/m3/gap_crash)
 set_tests_properties(m3_silent_spec_still_catches_crash PROPERTIES

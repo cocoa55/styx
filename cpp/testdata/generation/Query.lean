@@ -15,6 +15,7 @@ structure Config where
   deriving Repr, BEq, WireCodec
 
 abbrev Limit := UInt8
+abbrev Limits := List Limit
 
 inductive Cond where
   | below (limit : Limit)
@@ -41,6 +42,7 @@ inductive Op where
   | new
   | scan (filter : Filter)
   | within (bounds : Bounds)
+  | extra (limits : Limits)
   deriving Repr, BEq, WireCodec
 
 def Cond.matches (x : UInt8) : Cond → Bool
@@ -56,6 +58,7 @@ def step (s : UInt32) : Op → UInt32 × Bool
   | .new => (s + 1, true)
   | .scan f => (s, f.matches 5)
   | .within b => (s, b.low < 10 && b.high != 77)
+  | .extra ls => (s, ls.isEmpty)
 
 def spec : StateMachineSpec Config UInt32 Op Bool UInt32 Unit where
   init      := fun c => if c.unit then .error () else .ok 0

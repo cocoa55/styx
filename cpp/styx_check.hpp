@@ -34,6 +34,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <tuple>
 #include <typeinfo>
 #include <utility>
 #include <vector>
@@ -1100,15 +1101,17 @@ int shrink_and_report(const Bytes& original, const std::string& out_path, const 
 }
 
 template <class H, class Impl>
-void note_undocumented(std::optional<FailureIndex>& gaps, const Trace<H>& trace, const Verdict& v) {
+void note_undocumented(std::optional<FailureIndex>& gaps, Trace<H>& trace, Verdict& v) {
   if (!v.undocumented || !gaps || gaps->count_again(v.cls)) return;
-  const Bytes original = g_current;
+  std::optional<std::pair<Trace<H>, Verdict>> failure;
   Shrinker<H, Impl> shrinker(trace, [&](const Trace<H>& t) {
     const Verdict got = judge<H, Impl>(t);
+    if (got.code != kPass && !failure) failure.emplace(t, got);
     return got.undocumented && got.cls == v.cls;
   });
   gaps->record(encode_trace(shrinker.run(v.step)), v.cls, {});
-  g_current = original;
+  if (failure) std::tie(trace, v) = *failure;
+  g_current = encode_trace(trace);
 }
 
 template <class H, class Impl>
@@ -1123,8 +1126,8 @@ int collect(std::uint64_t seed, std::uint64_t runs, std::uint64_t max_ops, const
   std::uint64_t run = 0;
   int first = kPass;
   for (; run < runs && index.classes() < limit; ++run) {
-    const Trace<H> trace = arbitrary_trace<H>(rng, static_cast<std::size_t>(max_ops));
-    const Verdict v = judge<H, Impl>(trace);
+    Trace<H> trace = arbitrary_trace<H>(rng, static_cast<std::size_t>(max_ops));
+    Verdict v = judge<H, Impl>(trace);
     note_undocumented<H, Impl>(gaps, trace, v);
     if (v.code == kPass) continue;
     if (!is_in_process_shrinkable(v.code)) {
@@ -1623,8 +1626,8 @@ int main(int argc, char** argv) {
   SplitMix64 rng(seed);
   std::uint64_t known = 0;
   for (std::uint64_t run = 0; run < runs; ++run) {
-    const Trace<H> trace = arbitrary_trace<H>(rng, static_cast<std::size_t>(max_ops));
-    const Verdict v = judge<H, Impl>(trace);
+    Trace<H> trace = arbitrary_trace<H>(rng, static_cast<std::size_t>(max_ops));
+    Verdict v = judge<H, Impl>(trace);
     note_undocumented<H, Impl>(gaps, trace, v);
     if (v.code == kPass) continue;
     if (!g_known_ops.empty() && is_in_process_shrinkable(v.code)) {

@@ -79,9 +79,9 @@ def isUnit (ty : Expr) : Bool :=
   ty.isConstOf ``Unit || ty.isAppOfArity ``PUnit 0 || ty.getAppFn.isConstOf ``PUnit
 
 def unfoldAbbrevs (ty : Expr) : MetaM Expr := do
-  Meta.transform (← instantiateMVars ty) (post := fun e => do
+  Meta.transform (← instantiateMVars ty) (pre := fun e => do
     let e ← whnfR e
-    return .done (if e.isConstOf ``PUnit then mkConst ``Unit else e))
+    return if e.isConstOf ``PUnit then .done (mkConst ``Unit) else .continue e)
 
 def ctorFields (ctor : Name) : MetaM (Array (String × Expr)) := do
   let info ← getConstInfoCtor ctor
