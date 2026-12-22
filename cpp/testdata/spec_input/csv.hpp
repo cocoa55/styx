@@ -2,6 +2,7 @@
 
 #include "csv_contract.hpp"
 
+#include <csignal>
 #include <cstdint>
 #include <cstdlib>
 #include <expected>
@@ -26,6 +27,16 @@ namespace styx_test {
 #endif
 #ifdef CSV_CRASH_MUTANT
   if (field == 13U) std::abort();
+#endif
+#ifdef CSV_CRASH_ON_SHRINK_MUTANT
+  if (field == 50U) std::abort();
+#endif
+#ifdef CSV_KILL_ON_SHRINK_MUTANT
+  if (field == 50U) static_cast<void>(std::raise(SIGKILL));
+#endif
+#ifdef CSV_ABORT_ABOVE_200_MUTANT
+  if (field > 200U) std::abort();
+  if (field == 200U) return total;
 #endif
 #ifdef CSV_SEVEN_MUTANT
   if (field == 7U) return total;

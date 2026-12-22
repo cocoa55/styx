@@ -260,13 +260,55 @@ add_test(NAME m3_keep_going_reports_distinct_failures COMMAND styx check Csv.spe
          --type styx_test::Csv -D CSV_DROP_LAST_MUTANT -D CSV_SEVEN_MUTANT --backend prng --runs 2000 --keep-going 2
          --work ${CMAKE_BINARY_DIR}/m3/keep_going)
 set_tests_properties(m3_keep_going_reports_distinct_failures PROPERTIES
-  PASS_REGULAR_EXPRESSION "styx: 2 distinct minimal failure\\(s\\)" FIXTURES_SETUP spec_known)
+  PASS_REGULAR_EXPRESSION "failure group 1: Op: response .*op 1  { xs := \\[7\\] }.*also in group 1, possibly from another cause\n  [0-9]+.trace.min  [0-9]+x  { xs := \\[100\\] }.*styx: 2 distinct minimal failure\\(s\\) in 1 group\\(s\\)"
+  FIXTURES_SETUP spec_known)
+add_test(NAME m3_keep_going_separates_crash_from_mismatch COMMAND styx check Csv.spec
+         --spec-root ${PROJECT_SOURCE_DIR}/cpp/testdata/spec_input --impl ${PROJECT_SOURCE_DIR}/cpp/testdata/spec_input/csv.hpp
+         --type styx_test::Csv -D CSV_CRASH_MUTANT -D CSV_SEVEN_MUTANT --backend prng --runs 2000 --keep-going 2
+         --work ${CMAKE_BINARY_DIR}/m3/keep_going_crash)
+set_tests_properties(m3_keep_going_separates_crash_from_mismatch PROPERTIES
+  PASS_REGULAR_EXPRESSION "most frequent first\n.*Op: response\n.*exit 79: crash or uncaught exception.*2 group\\(s\\)|most frequent first\n.*exit 79: crash or uncaught exception.*Op: response\n.*2 group\\(s\\)")
+add_test(NAME m3_keep_going_keeps_failure_when_shrinking_crashes COMMAND styx check Csv.spec
+         --spec-root ${PROJECT_SOURCE_DIR}/cpp/testdata/spec_input --impl ${PROJECT_SOURCE_DIR}/cpp/testdata/spec_input/csv.hpp
+         --type styx_test::Csv -D CSV_DROP_LAST_MUTANT -D CSV_CRASH_ON_SHRINK_MUTANT --backend prng --runs 2000 --keep-going 3
+         --work ${CMAKE_BINARY_DIR}/m3/keep_going_shrink_crash)
+set_tests_properties(m3_keep_going_keeps_failure_when_shrinking_crashes PROPERTIES
+  PASS_REGULAR_EXPRESSION "most frequent first\n.*Op: response\n.*styx: search incomplete")
+add_test(NAME m3_keep_going_keeps_failure_when_shrinking_is_killed COMMAND styx check Csv.spec
+         --spec-root ${PROJECT_SOURCE_DIR}/cpp/testdata/spec_input --impl ${PROJECT_SOURCE_DIR}/cpp/testdata/spec_input/csv.hpp
+         --type styx_test::Csv -D CSV_DROP_LAST_MUTANT -D CSV_KILL_ON_SHRINK_MUTANT --backend prng --runs 2000 --keep-going 3
+         --work ${CMAKE_BINARY_DIR}/m3/keep_going_shrink_kill)
+set_tests_properties(m3_keep_going_keeps_failure_when_shrinking_is_killed PROPERTIES
+  PASS_REGULAR_EXPRESSION "most frequent first\n.*Op: response\n.*styx: search incomplete")
+add_test(NAME m3_keep_going_lists_failures_seen_while_shrinking_a_crash COMMAND styx check Csv.spec
+         --spec-root ${PROJECT_SOURCE_DIR}/cpp/testdata/spec_input --impl ${PROJECT_SOURCE_DIR}/cpp/testdata/spec_input/csv.hpp
+         --type styx_test::Csv -D CSV_ABORT_ABOVE_200_MUTANT --backend prng --runs 20 --keep-going 2
+         --work ${CMAKE_BINARY_DIR}/m3/keep_going_side)
+set_tests_properties(m3_keep_going_lists_failures_seen_while_shrinking_a_crash PROPERTIES
+  PASS_REGULAR_EXPRESSION "exit 79: crash or uncaught exception.*seen only while shrinking.*side-1.trace  Op: response")
+add_test(NAME m3_keep_going_groups_by_field_and_action COMMAND styx check Styx.OrderBook.spec --impl ${PROJECT_SOURCE_DIR}/cpp/order_book.hpp
+         --type styx::order_book::OrderBook -D STYX_M4_MUTANT --backend prng --runs 2000 --keep-going 50
+         --work ${CMAKE_BINARY_DIR}/m3/keep_going_fields)
+set_tests_properties(m3_keep_going_groups_by_field_and_action PROPERTIES
+  PASS_REGULAR_EXPRESSION "most frequent first\n.*limit: response.*cancel: response.*styx: [1-9][0-9]+ distinct minimal failure\\(s\\) in 11 group\\(s\\).*seen only while shrinking, not counted above.*side-[0-9]+.trace  ")
 add_test(NAME m3_known_skips_failures COMMAND styx check Csv.spec
          --spec-root ${PROJECT_SOURCE_DIR}/cpp/testdata/spec_input --impl ${PROJECT_SOURCE_DIR}/cpp/testdata/spec_input/csv.hpp
          --type styx_test::Csv -D CSV_SEVEN_MUTANT --backend prng --runs 2000
          --known ${CMAKE_BINARY_DIR}/m3/keep_going/distinct --work ${CMAKE_BINARY_DIR}/m3/known)
 set_tests_properties(m3_known_skips_failures PROPERTIES
   PASS_REGULAR_EXPRESSION "matches the Lean oracle\n.*[1-9][0-9]* traces hit known failures" FIXTURES_REQUIRED spec_known)
+add_test(NAME m3_known_skips_failures_whose_shrink_crashes COMMAND styx check Csv.spec
+         --spec-root ${PROJECT_SOURCE_DIR}/cpp/testdata/spec_input --impl ${PROJECT_SOURCE_DIR}/cpp/testdata/spec_input/csv.hpp
+         --type styx_test::Csv -D CSV_DROP_LAST_MUTANT -D CSV_CRASH_ON_SHRINK_MUTANT --backend prng --runs 2000 --keep-going 3
+         --known ${CMAKE_BINARY_DIR}/m3/keep_going/distinct --work ${CMAKE_BINARY_DIR}/m3/known_crash)
+set_tests_properties(m3_known_skips_failures_whose_shrink_crashes PROPERTIES
+  PASS_REGULAR_EXPRESSION "most frequent first\n  group 1  [0-9]+x  exit 79" FIXTURES_REQUIRED spec_known)
+add_test(NAME m3_known_keeps_failure_whose_shrink_is_killed COMMAND styx check Csv.spec
+         --spec-root ${PROJECT_SOURCE_DIR}/cpp/testdata/spec_input --impl ${PROJECT_SOURCE_DIR}/cpp/testdata/spec_input/csv.hpp
+         --type styx_test::Csv -D CSV_DROP_LAST_MUTANT -D CSV_KILL_ON_SHRINK_MUTANT --backend prng --runs 2000 --keep-going 3
+         --known ${CMAKE_BINARY_DIR}/m3/keep_going/distinct --work ${CMAKE_BINARY_DIR}/m3/known_kill)
+set_tests_properties(m3_known_keeps_failure_whose_shrink_is_killed PROPERTIES
+  PASS_REGULAR_EXPRESSION "exit 137: stopped while shrinking a known failure\n.*styx: search incomplete" FIXTURES_REQUIRED spec_known)
 add_test(NAME m3_diff_agreeing_impls COMMAND styx check Csv.spec
          --spec-root ${PROJECT_SOURCE_DIR}/cpp/testdata/spec_input --impl ${PROJECT_SOURCE_DIR}/cpp/testdata/spec_input/csv.hpp
          --type styx_test::Csv --impl-b ${PROJECT_SOURCE_DIR}/cpp/testdata/spec_input/csv.hpp --type-b styx_test::Csv

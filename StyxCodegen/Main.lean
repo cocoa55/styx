@@ -229,7 +229,7 @@ def emitType (t : UserType) : M String := do
 def emitCodec (ns : String) (t : UserType) : M String := do
   let name ← lastName t.name
   let q := s!"{ns}::{name}"
-  let structCodec (qn : String) (fields : Array (String × Expr)) (ranges : Array (Option (Int × Int))) : M String := do
+  let structCodec (qn label : String) (fields : Array (String × Expr)) (ranges : Array (Option (Int × Int))) : M String := do
     let mut enc := ""
     let mut dec := ""
     let mut vals := #[]
@@ -268,15 +268,28 @@ def emitCodec (ns : String) (t : UserType) : M String := do
     let candBody := if fields.isEmpty then "    static_cast<void>(value);\n    return {};\n"
       else s!"    std::vector<{qn}> out;\n{cands}    return out;\n"
     let candSpec := s!"template <>\nstruct Candidates<{qn}> \{\n  static std::vector<{qn}> of(const {qn}& value) \{\n{candBody}  }\n};\n\n"
-    return rangesSpec ++ candSpec ++ s!"template <>\nstruct Codec<{qn}> \{\n  static void encode(std::vector<std::uint8_t>& out, const {qn}& value) \{\n{encBody}  }\n  static std::optional<{qn}> decode(ByteCursor& in) \{\n{decBody}    return {qn}\{{", ".intercalate vals.toList}};\n  }\n  template <class R>\n  static {qn} arbitrary(R& rng) \{\n{arbBody}    return {qn}\{{", ".intercalate arbs.toList}};\n  }\n};\n\n"
+    let labelSpec := s!"template <>\nstruct Label<{qn}> \{\n  static std::string of(const {qn}& value) \{\n    static_cast<void>(value);\n    return \"{label}\";\n  }\n};\n\n"
+    let sketches := fields.map fun (f, _) => s!"\"{f} \" + Sketch<std::decay_t<decltype(value.{f})>>::of(value.{f})"
+    let sketchBody := if fields.isEmpty then s!"    static_cast<void>(value);\n    return \"{label}\";\n"
+      else s!"    return std::string(\"{label}\{\") + {" + \", \" + ".intercalate sketches.toList} + \"}\";\n"
+    let sketchSpec := s!"template <>\nstruct Sketch<{qn}> \{\n  static std::string of(const {qn}& value) \{\n{sketchBody}  }\n};\n\n"
+    let diffs := String.join (fields.toList.map fun (f, _) =>
+      s!"    Diff<std::decay_t<decltype(spec.{f})>>::of(path + \".{f}\", spec.{f}, impl.{f}, out);\n")
+    let diffBody := if fields.isEmpty then
+      "    static_cast<void>(path);\n    static_cast<void>(spec);\n    static_cast<void>(impl);\n    static_cast<void>(out);\n" else diffs
+    let diffSpec := s!"template <>\nstruct Diff<{qn}> \{\n  static void of(const std::string& path, const {qn}& spec, const {qn}& impl, std::vector<std::string>& out) \{\n{diffBody}  }\n};\n\n"
+    return rangesSpec ++ candSpec ++ labelSpec ++ sketchSpec ++ diffSpec ++ s!"template <>\nstruct Codec<{qn}> \{\n  static void encode(std::vector<std::uint8_t>& out, const {qn}& value) \{\n{encBody}  }\n  static std::optional<{qn}> decode(ByteCursor& in) \{\n{decBody}    return {qn}\{{", ".intercalate vals.toList}};\n  }\n  template <class R>\n  static {qn} arbitrary(R& rng) \{\n{arbBody}    return {qn}\{{", ".intercalate arbs.toList}};\n  }\n};\n\n"
   match t.shape with
   | .enum ctors =>
-    return s!"template <>\nstruct Codec<{q}> \{\n  static void encode(std::vector<std::uint8_t>& out, {q} value) \{\n    out.push_back(static_cast<std::uint8_t>(value));\n  }\n  static std::optional<{q}> decode(ByteCursor& in) \{\n    const auto tag = in.read_u8();\n    if (!tag || *tag >= {ctors.size}U) return std::nullopt;\n    return static_cast<{q}>(*tag);\n  }\n  template <class R>\n  static {q} arbitrary(R& rng) \{\n    return static_cast<{q}>(rng.next_u64() % {ctors.size}U);\n  }\n};\n\n"
-  | .struct _ fields => structCodec q fields (← fieldRanges t.name)
+    let names ← ctors.mapM fun c => lastName c
+    let cases := String.join (names.toList.map fun c => s!"      case {q}::{c}: return \"{c}\";\n")
+    let labelSpec := s!"template <>\nstruct Label<{q}> \{\n  static std::string of({q} value) \{\n    switch (value) \{\n{cases}    }\n    return \"?\";\n  }\n};\n\ntemplate <>\nstruct Sketch<{q}> \{\n  static std::string of({q} value) \{ return Label<{q}>::of(value); }\n};\n\n"
+    return labelSpec ++ s!"template <>\nstruct Codec<{q}> \{\n  static void encode(std::vector<std::uint8_t>& out, {q} value) \{\n    out.push_back(static_cast<std::uint8_t>(value));\n  }\n  static std::optional<{q}> decode(ByteCursor& in) \{\n    const auto tag = in.read_u8();\n    if (!tag || *tag >= {ctors.size}U) return std::nullopt;\n    return static_cast<{q}>(*tag);\n  }\n  template <class R>\n  static {q} arbitrary(R& rng) \{\n    return static_cast<{q}>(rng.next_u64() % {ctors.size}U);\n  }\n};\n\n"
+  | .struct _ fields => structCodec q name fields (← fieldRanges t.name)
   | .variant ctors =>
     let mut out := ""
     for (c, fs) in ctors do
-      out := out ++ (← structCodec s!"{ns}::{← ctorStructName t.name c}" fs (← ctorRanges c))
+      out := out ++ (← structCodec s!"{ns}::{← ctorStructName t.name c}" (← lastName c) fs (← ctorRanges c))
     return out
 
 def cppQualify (_ns : String) (cty : String) : String := cty
@@ -592,6 +605,11 @@ unsafe def explain (specName : Name) (trace impl : List UInt8) : MetaM String :=
   let out ← evalExpr String (mkConst ``String) e
   return out.replace s!"{specName.getPrefix}." ""
 
+unsafe def summarize (specName : Name) (traces : List (List UInt8)) : MetaM (List String) := do
+  let e ← mkAppM `Styx.Explain.summaries #[mkConst specName, toExpr traces]
+  let lines ← evalExpr (List String) (mkApp (mkConst ``List [0]) (mkConst ``String)) e
+  return lines.map (·.replace s!"{specName.getPrefix}." "")
+
 unsafe def explainHistory (specName : Name) (hist : List UInt8) (maxSteps : Nat) : MetaM String := do
   let info ← getConstInfo specName
   let specTy ← whnfR info.type
@@ -639,6 +657,10 @@ unsafe def main (args : List String) : IO UInt32 := do
     | ["--explain", spec, trace, impl] => runMeta spec do
         let s ← StyxCodegen.explain spec.toName (← readBytes trace) (← readBytes impl)
         IO.print s
+    | ["--summarize", spec, list, out] => runMeta spec do
+        let traces ← (← IO.FS.lines list).toList.mapM fun p => readBytes p
+        let lines ← StyxCodegen.summarize spec.toName traces
+        IO.FS.writeFile out (String.join (lines.map (· ++ "\n")))
     | ["--explain-history", spec, hist] =>
         unless ← System.FilePath.pathExists hist do
           IO.eprintln s!"styx-codegen: history file not found: {hist}"
@@ -659,7 +681,7 @@ unsafe def main (args : List String) : IO UInt32 := do
             IO.print s
     | [spec, out] => runMeta spec (StyxCodegen.generate spec.toName out)
     | _ =>
-      IO.eprintln "usage: styx-codegen <spec-decl> <out-dir> | --explain <spec-decl> <trace> [impl-transcript] | --explain-history <spec-decl> <history> [max-steps]"
+      IO.eprintln "usage: styx-codegen <spec-decl> <out-dir> | --explain <spec-decl> <trace> [impl-transcript] | --summarize <spec-decl> <trace-list> <out> | --explain-history <spec-decl> <history> [max-steps]"
       return 2
   match res with
   | .ok _ => return 0

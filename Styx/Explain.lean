@@ -200,6 +200,24 @@ def explainRelational (spec : RelationalSpec Config State Op Response Observable
           diverged := true
     return out
 
+def summary (Config Op : Type) [WireCodec Config] [WireCodec Op] [Repr Config] [Repr Op] (trace : List UInt8) : String :=
+  match decode (α := Config) trace with
+  | .error _ => "(cannot decode config)"
+  | .ok (c, rest) =>
+    match decodeOps (Op := Op) trace.length rest with
+    | .error _ => "(cannot decode ops)"
+    | .ok ops => ((" ; ".intercalate (ops.map fmt) ++ s!"   with {fmt c}").replace "\n" " ").replace "\t" " "
+
+class Summarize (Spec : Type) where
+  summary : Spec → List UInt8 → String
+
+instance : Summarize (StateMachineSpec Config State Op Response Observable InitErr) := ⟨fun _ => summary Config Op⟩
+
+instance : Summarize (RelationalSpec Config State Op Response Observable InitErr) := ⟨fun _ => summary Config Op⟩
+
+def summaries {Spec : Type} [Summarize Spec] (spec : Spec) (traces : List (List UInt8)) : List String :=
+  traces.map (Summarize.summary spec)
+
 def fmtRefs (refs : Array OpRef) : String :=
   if refs.isEmpty then "(empty)"
   else " -> ".intercalate (refs.toList.map fun r => s!"T{r.tid}#{r.seq}")
