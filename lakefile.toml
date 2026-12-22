@@ -13,11 +13,18 @@ name = "Styx"
 name = "StyxTest"
 globs = ["StyxTest.+"]
 
+[[input_file]]
+name = "runtime"
+path = "StyxCodegen/runtime.hpp"
+text = true
+
 [[lean_lib]]
 name = "StyxCodegen"
 globs = ["StyxCodegen.+"]
+needs = ["runtime"]
 
 [[lean_exe]]
 name = "styx-codegen"
 root = "StyxCodegen.Main"
+needs = ["runtime"]
 supportInterpreter = true

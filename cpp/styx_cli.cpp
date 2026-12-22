@@ -388,6 +388,8 @@ int build_external(const Options& o, const fs::path& spec_root, const std::strin
   if (!contract_fresh || !harness_fresh) {
     rc = run_codegen({STYX_LAKE, "exe", "styx-codegen", o.spec, gen.string()}, lake_dir.string(), gen);
     if (rc != 0) return rc;
+  } else {
+    print_codegen_log(gen / "codegen.log");
   }
   std::vector<std::string> inputs{std::string(STYX_SOURCE_DIR) + "/ffi/styx_ffi_bridge.c",
                                   std::string(STYX_SOURCE_DIR) + "/ffi/styx_oracle.c",
@@ -668,7 +670,7 @@ int run_diff(const Options& o, const fs::path& gen, const std::string& snake, co
     };
     for (const auto& l : links) link.push_back(fs::exists(l) ? fs::absolute(l).string() : l);
     fs::path driver = work / ("driver_" + suffix);
-    std::vector<std::string> build{STYX_CXX, driver_tu.string(), "-o", driver.string(), "-fsanitize=address,undefined"};
+    std::vector<std::string> build{STYX_CXX, driver_tu.string(), "-o", driver.string(), "-fsanitize=address,undefined", "-DSTYX_COMPARE_IMPLS"};
     build.insert(build.end(), flags.begin(), flags.end());
     build.insert(build.end(), san.begin(), san.end());
     build.insert(build.end(), link.begin(), link.end());
@@ -915,9 +917,7 @@ std::vector<FailureGroup> read_groups(const fs::path& dir) {
   return groups;
 }
 
-void report_groups(const Options& o, const fs::path& driver, const fs::path& lake_dir, const fs::path& dir) {
-  constexpr std::size_t kListed = 10;
-  auto groups = read_groups(dir);
+void summarize(const Options& o, const fs::path& lake_dir, const fs::path& dir, std::vector<FailureGroup>& groups) {
   const fs::path list = dir / "summary.in";
   const fs::path lines = dir / "summary.out";
   {
@@ -930,12 +930,37 @@ void report_groups(const Options& o, const fs::path& driver, const fs::path& lak
     std::printf("styx: could not print the actions of each trace; replay the trace files instead\n");
   }
   std::ifstream in(lines);
+  for (auto& group : groups) {
+    for (auto& m : group.members) std::getline(in, m.text);
+  }
+  std::error_code ec;
+  fs::remove(list, ec);
+  fs::remove(lines, ec);
+}
+
+void report_undocumented(const Options& o, const fs::path& lake_dir, const fs::path& dir) {
+  auto gaps = read_groups(dir);
+  if (gaps.empty()) return;
+  summarize(o, lake_dir, dir, gaps);
+  std::printf("styx: %zu difference(s) where the spec says the docs are silent; not failures\n", gaps.size());
+  for (const auto& gap : gaps) {
+    const auto& lead = gap.members.front();
+    std::printf("  %zux  %s\n      %s.trace.min  %s\n", gap.hits, gap.cls.c_str(), lead.id.c_str(), lead.text.c_str());
+  }
+  std::printf("styx: a trace stops at the first such difference, so later steps in it were not checked (traces in %s)\n",
+              dir.c_str());
+  std::fflush(stdout);
+}
+
+void report_groups(const Options& o, const fs::path& driver, const fs::path& lake_dir, const fs::path& dir) {
+  constexpr std::size_t kListed = 10;
+  auto groups = read_groups(dir);
+  summarize(o, lake_dir, dir, groups);
   std::ofstream all(dir / "groups.txt");
   std::size_t distinct = 0;
   for (std::size_t g = 0; g < groups.size(); ++g) {
     auto& group = groups[g];
     distinct += group.members.size();
-    for (auto& m : group.members) std::getline(in, m.text);
     all << "group " << g + 1 << ": " << group.cls << " (" << group.hits << " failures)\n";
     for (const auto& m : group.members) all << "  " << m.id << ".trace.min  " << m.hits << "x  " << m.text << '\n';
   }
@@ -961,9 +986,6 @@ void report_groups(const Options& o, const fs::path& driver, const fs::path& lak
       std::printf("  %zu more in %s\n", group.members.size() - shown, (dir / "groups.txt").c_str());
     }
   }
-  std::error_code ec;
-  fs::remove(list, ec);
-  fs::remove(lines, ec);
   std::vector<std::size_t> order(groups.size());
   std::iota(order.begin(), order.end(), std::size_t{0});
   std::ranges::stable_sort(order, std::ranges::greater{}, [&](std::size_t g) { return groups[g].hits; });
@@ -1062,7 +1084,8 @@ int run_collect(const Options& o, const fs::path& driver, const fs::path& lake_d
     fs::remove(art, ec);
     fs::remove(art_min, ec);
     const int rc = run({driver.string(), "--seed", std::to_string(base + attempt * 1000003U), "--runs", o.runs, "--max-ops",
-                        o.max_ops, "--artifact", art.string(), "--collect", dir.string(), std::to_string(o.keep_going)},
+                        o.max_ops, "--artifact", art.string(), "--undocumented",
+                        (work / "undocumented").string(), "--collect", dir.string(), std::to_string(o.keep_going)},
                        std::nullopt, known_env(o.known, {}));
     if (first == 0) first = rc;
     if (fs::exists(dir / "pending.trace")) {
@@ -1230,8 +1253,11 @@ int check(const Options& o) {
     return kGateFailed;
   }
   const fs::path artifact = work / "failure.trace";
+  const fs::path gaps = work / "undocumented";
   std::error_code ec;
   fs::remove(artifact, ec);
+  fs::remove_all(gaps, ec);
+  fs::create_directories(gaps);
 
   const auto run_libfuzzer_pass = [&](const std::string& fuzz_budget) -> int {
     if (finish_fuzzer_build() != 0) return kGateFailed;
@@ -1254,6 +1280,7 @@ int check(const Options& o) {
   if (o.keep_going > 1 && o.backend != "libfuzzer") {
     rc = run_collect(o, driver, lake_dir, work);
     if (rc != 0 && wants_fuzzer) std::printf("styx: the libFuzzer pass did not run, because the PRNG pass found failures\n");
+    report_undocumented(o, lake_dir, gaps);
     if (rc != 0) return rc;
     if (o.backend == "hybrid" && !o.known.empty()) {
       std::printf("styx: --known applies to the PRNG backend; skipping the libFuzzer pass\n");
@@ -1261,8 +1288,10 @@ int check(const Options& o) {
       rc = run_libfuzzer_pass(o.fuzz_runs);
     }
   } else if (o.backend == "prng" || o.backend == "hybrid") {
-    rc = run({driver.string(), "--seed", o.seed, "--runs", o.runs, "--max-ops", o.max_ops, "--artifact", artifact.string()},
+    rc = run({driver.string(), "--seed", o.seed, "--runs", o.runs, "--max-ops", o.max_ops, "--artifact", artifact.string(),
+              "--undocumented", gaps.string()},
              std::nullopt, known_env(o.known, {}));
+    report_undocumented(o, lake_dir, gaps);
     if ((rc == 77 || rc == 78 || rc == 79 || rc == 80) && fs::exists(artifact)) {
       static_cast<void>(run({driver.string(), "--shrink", artifact.string()}));
     }

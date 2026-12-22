@@ -113,16 +113,24 @@ struct Candidates<std::vector<T>> {
   }
 };
 
+template <class T>
+struct Simpler {
+  static std::vector<T> of(const T& value) {
+    static_cast<void>(value);
+    return {};
+  }
+};
+
 template <class... Ts>
 struct Candidates<std::variant<Ts...>> {
   static std::vector<std::variant<Ts...>> of(const std::variant<Ts...>& value) {
-    return std::visit(
-        [](const auto& alt) {
-          std::vector<std::variant<Ts...>> out;
+    std::vector<std::variant<Ts...>> out = Simpler<std::variant<Ts...>>::of(value);
+    std::visit(
+        [&out](const auto& alt) {
           for (auto&& c : Candidates<std::decay_t<decltype(alt)>>::of(alt)) out.emplace_back(c);
-          return out;
         },
         value);
+    return out;
   }
 };
 
@@ -136,6 +144,25 @@ template <class T, class R>
   const std::uint64_t raw = rng.next_u64();
   if (span == std::numeric_limits<U>::max()) return static_cast<T>(static_cast<U>(raw));
   return static_cast<T>(static_cast<U>(static_cast<U>(lo) + static_cast<U>(raw % (std::uint64_t{span} + 1U))));
+}
+
+template <class T, std::size_t N, class R, class F>
+[[nodiscard]] T arbitrary_favored(R& rng, const std::array<T, N>& favored, F otherwise) {
+  if (rng.next_u64() % 4U == 0U) return favored[static_cast<std::size_t>(rng.next_u64() % N)];
+  return otherwise();
+}
+
+template <class T>
+struct Weights;
+
+template <class R, std::size_t N>
+[[nodiscard]] std::size_t weighted_pick(R& rng, const std::array<std::uint32_t, N>& weights) {
+  std::uint64_t total = 0;
+  for (const std::uint32_t w : weights) total += w;
+  std::uint64_t left = rng.next_u64() % total;
+  std::size_t i = 0;
+  while (left >= weights[i]) left -= weights[i++];
+  return i;
 }
 
 template <class T>
@@ -329,8 +356,13 @@ struct Codec<std::variant<Ts...>> {
 
   template <class R>
   static V arbitrary(R& rng) {
-    return arbitrary_at(static_cast<std::size_t>(rng.next_u64() % sizeof...(Ts)), rng,
-                        std::index_sequence_for<Ts...>{});
+    std::size_t tag = 0;
+    if constexpr (requires { Weights<V>::values; }) {
+      tag = weighted_pick(rng, Weights<V>::values);
+    } else {
+      tag = static_cast<std::size_t>(rng.next_u64() % sizeof...(Ts));
+    }
+    return arbitrary_at(tag, rng, std::index_sequence_for<Ts...>{});
   }
 
  private:
