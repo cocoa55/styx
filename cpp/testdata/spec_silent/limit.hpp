@@ -4,6 +4,7 @@
 
 #include <cstdint>
 #include <expected>
+#include <utility>
 #include <variant>
 
 namespace styx_test {
@@ -16,6 +17,10 @@ class Limit {
     const std::uint32_t at = std::get<styx::limit::OpSeek>(op).at_;
 #ifdef LIMIT_ZERO_MUTANT
     if (at == 0U) return false;
+#endif
+#ifdef LIMIT_FIRST_CALL_MUTANT
+    static bool seen = false;
+    if (at == 33554432U && !std::exchange(seen, true)) return false;
 #endif
 #ifdef LIMIT_INVARIANT_MUTANT
     broken_ = broken_ || at == 33554432U;

@@ -1130,15 +1130,16 @@ int collect(std::uint64_t seed, std::uint64_t runs, std::uint64_t max_ops, const
   std::uint64_t known = 0;
   std::uint64_t run = 0;
   int first = kPass;
-  std::vector<Trace<H>> met_while_shrinking;
+  std::vector<std::pair<Trace<H>, Verdict>> met_while_shrinking;
   while ((run < runs || !met_while_shrinking.empty()) && index.classes() < limit) {
-    const std::optional<Trace<H>> met = take_last(met_while_shrinking);
+    const auto met = take_last(met_while_shrinking);
     if (!met) ++run;
-    const Trace<H> trace = met ? *met : arbitrary_trace<H>(rng, static_cast<std::size_t>(max_ops));
-    const Verdict v = judge<H, Impl>(trace);
+    const Trace<H> trace = met ? met->first : arbitrary_trace<H>(rng, static_cast<std::size_t>(max_ops));
+    const Verdict v = met ? met->second : judge<H, Impl>(trace);
+    if (met) g_current = encode_trace(trace);
     note_undocumented<H, Impl>(gaps, trace, v, [&](const Trace<H>& t, const Verdict& failure) {
       index.record_side(encode_trace(t), failure.cls);
-      met_while_shrinking.push_back(t);
+      met_while_shrinking.emplace_back(t, failure);
     });
     if (v.code == kPass) continue;
     if (!is_in_process_shrinkable(v.code)) {
@@ -1151,7 +1152,7 @@ int collect(std::uint64_t seed, std::uint64_t runs, std::uint64_t max_ops, const
     const Trace<H>& best = shrinker.run(v.step);
     const Bytes minimal = encode_trace(best);
     if (std::find(g_known_ops.begin(), g_known_ops.end(), minimal) != g_known_ops.end()) {
-      ++known;
+      if (!met) ++known;
       index.record_known(v.cls);
       index.end();
       continue;
@@ -1637,13 +1638,16 @@ int main(int argc, char** argv) {
   SplitMix64 rng(seed);
   std::uint64_t known = 0;
   std::uint64_t run = 0;
-  std::vector<Trace<H>> met_while_shrinking;
+  std::vector<std::pair<Trace<H>, Verdict>> met_while_shrinking;
   while (run < runs || !met_while_shrinking.empty()) {
-    const std::optional<Trace<H>> met = take_last(met_while_shrinking);
+    const auto met = take_last(met_while_shrinking);
     if (!met) ++run;
-    const Trace<H> trace = met ? *met : arbitrary_trace<H>(rng, static_cast<std::size_t>(max_ops));
-    const Verdict v = judge<H, Impl>(trace);
-    note_undocumented<H, Impl>(gaps, trace, v, [&](const Trace<H>& t, const Verdict&) { met_while_shrinking.push_back(t); });
+    const Trace<H> trace = met ? met->first : arbitrary_trace<H>(rng, static_cast<std::size_t>(max_ops));
+    const Verdict v = met ? met->second : judge<H, Impl>(trace);
+    if (met) g_current = encode_trace(trace);
+    note_undocumented<H, Impl>(gaps, trace, v, [&](const Trace<H>& t, const Verdict& failure) {
+      met_while_shrinking.emplace_back(t, failure);
+    });
     if (v.code == kPass) continue;
     if (!g_known_ops.empty() && is_in_process_shrinkable(v.code)) {
       const Bytes original = encode_trace(trace);
@@ -1651,7 +1655,7 @@ int main(int argc, char** argv) {
       const Bytes canonical = encode_trace(quick.run(v.step));
       g_current = original;
       if (std::find(g_known_ops.begin(), g_known_ops.end(), canonical) != g_known_ops.end()) {
-        ++known;
+        if (!met) ++known;
         continue;
       }
     }

@@ -374,6 +374,12 @@ add_test(NAME m3_silent_spec_catches_bug_beside_known COMMAND styx check Limit.s
          -D LIMIT_INVARIANT_MUTANT --known ${CMAKE_BINARY_DIR}/m3/silent_known/distinct --work ${CMAKE_BINARY_DIR}/m3/silent_beside)
 set_tests_properties(m3_silent_spec_catches_bug_beside_known PROPERTIES
   PASS_REGULAR_EXPRESSION "gate 4/4 differential fuzz: FAILED.*op 1  Op.seek 33554432" FIXTURES_REQUIRED silent_known)
+add_test(NAME m3_silent_spec_catches_first_call_bug COMMAND styx check Limit.spec
+         --spec-root ${PROJECT_SOURCE_DIR}/cpp/testdata/spec_silent --impl ${PROJECT_SOURCE_DIR}/cpp/testdata/spec_silent/limit.hpp
+         --type styx_test::Limit --backend prng --runs 200 -D LIMIT_FIRST_CALL_MUTANT -D LIMIT_CORRECT
+         --work ${CMAKE_BINARY_DIR}/m3/silent_first_call)
+set_tests_properties(m3_silent_spec_catches_first_call_bug PROPERTIES
+  PASS_REGULAR_EXPRESSION "gate 4/4 differential fuzz: FAILED")
 add_test(NAME m3_silent_spec_still_catches_crash COMMAND styx check Gap.spec --spec-root ${PROJECT_SOURCE_DIR}/cpp/testdata/spec_silent --impl ${PROJECT_SOURCE_DIR}/cpp/testdata/spec_silent/gap.hpp --type styx_test::Gap --backend prng --runs 2000 -D GAP_CRASH_MUTANT
          --work ${CMAKE_BINARY_DIR}/m3/gap_crash)
 set_tests_properties(m3_silent_spec_still_catches_crash PROPERTIES
