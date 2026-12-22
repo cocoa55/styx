@@ -525,6 +525,123 @@ template <class T>
   return value;
 }
 
+template <class T>
+struct Label {
+  static std::string of(const T& value) {
+    static_cast<void>(value);
+    return "op";
+  }
+};
+
+template <class... Ts>
+struct Label<std::variant<Ts...>> {
+  static std::string of(const std::variant<Ts...>& value) {
+    return std::visit([](const auto& alt) { return Label<std::decay_t<decltype(alt)>>::of(alt); }, value);
+  }
+};
+
+template <class T>
+struct Sketch {
+  static std::string of(const T& value) {
+    static_cast<void>(value);
+    return "_";
+  }
+};
+
+template <>
+struct Sketch<bool> {
+  static std::string of(bool value) { return value ? "true" : "false"; }
+};
+
+template <>
+struct Sketch<std::string> {
+  static std::string of(const std::string& value) { return value.empty() ? "empty" : "nonempty"; }
+};
+
+template <class T>
+struct Sketch<std::vector<T>> {
+  static std::string of(const std::vector<T>& value) { return value.empty() ? "empty" : "nonempty"; }
+};
+
+template <class T>
+struct Sketch<std::optional<T>> {
+  static std::string of(const std::optional<T>& value) {
+    return value ? "some(" + Sketch<T>::of(*value) + ")" : "none";
+  }
+};
+
+template <class T, class E>
+struct Sketch<std::expected<T, E>> {
+  static std::string of(const std::expected<T, E>& value) {
+    if (!value) return "error(" + Sketch<E>::of(value.error()) + ")";
+    if constexpr (std::is_void_v<T>) {
+      return "ok";
+    } else {
+      return "ok(" + Sketch<T>::of(*value) + ")";
+    }
+  }
+};
+
+template <class... Ts>
+struct Sketch<std::variant<Ts...>> {
+  static std::string of(const std::variant<Ts...>& value) {
+    return std::visit([](const auto& alt) { return Sketch<std::decay_t<decltype(alt)>>::of(alt); }, value);
+  }
+};
+
+template <class T>
+struct Diff {
+  static void of(const std::string& path, const T& spec, const T& impl, std::vector<std::string>& out) {
+    if (encode_bytes(spec) == encode_bytes(impl)) return;
+    const std::string want = Sketch<T>::of(spec);
+    const std::string got = Sketch<T>::of(impl);
+    out.push_back(want == got ? path : path + " (spec " + want + ", impl " + got + ")");
+  }
+};
+
+template <class T>
+struct Diff<std::optional<T>> {
+  static void of(const std::string& path, const std::optional<T>& spec, const std::optional<T>& impl,
+                 std::vector<std::string>& out) {
+    if (spec && impl) {
+      Diff<T>::of(path, *spec, *impl, out);
+    } else if (spec || impl) {
+      out.push_back(path + " (spec " + Sketch<std::optional<T>>::of(spec) + ", impl " + Sketch<std::optional<T>>::of(impl) + ")");
+    }
+  }
+};
+
+template <class T, class E>
+struct Diff<std::expected<T, E>> {
+  static void of(const std::string& path, const std::expected<T, E>& spec, const std::expected<T, E>& impl,
+                 std::vector<std::string>& out) {
+    if (spec.has_value() != impl.has_value()) {
+      out.push_back(path + " (spec " + Sketch<std::expected<T, E>>::of(spec) + ", impl " + Sketch<std::expected<T, E>>::of(impl) + ")");
+    } else if (!spec) {
+      Diff<E>::of(path, spec.error(), impl.error(), out);
+    } else if constexpr (!std::is_void_v<T>) {
+      Diff<T>::of(path, *spec, *impl, out);
+    }
+  }
+};
+
+template <class... Ts>
+struct Diff<std::variant<Ts...>> {
+  static void of(const std::string& path, const std::variant<Ts...>& spec, const std::variant<Ts...>& impl,
+                 std::vector<std::string>& out) {
+    if (spec.index() != impl.index()) {
+      out.push_back(path + " (spec " + Sketch<std::variant<Ts...>>::of(spec) + ", impl " + Sketch<std::variant<Ts...>>::of(impl) + ")");
+      return;
+    }
+    std::visit(
+        [&](const auto& want) {
+          using Alt = std::decay_t<decltype(want)>;
+          Diff<Alt>::of(path, want, std::get<Alt>(impl), out);
+        },
+        spec);
+  }
+};
+
 inline void report(std::string_view kind, std::string_view label) {
   std::fprintf(stderr, "styx %.*s FAILED: %.*s\n", static_cast<int>(kind.size()), kind.data(),
                static_cast<int>(label.size()), label.data());

@@ -27,8 +27,10 @@
 #include <exception>
 #include <fstream>
 #include <iterator>
+#include <map>
 #include <memory>
 #include <optional>
+#include <set>
 #include <span>
 #include <string>
 #include <string_view>
@@ -456,7 +458,56 @@ template <class H>
 struct Verdict {
   int code = kPass;
   std::size_t step = 0;
+  std::string cls;
 };
+
+[[nodiscard]] inline std::string join(const std::vector<std::string>& parts) {
+  std::string out;
+  for (const auto& part : parts) out += (out.empty() ? "" : ", ") + part;
+  return out;
+}
+
+template <class T>
+[[nodiscard]] bool diff_next(const char* root, ByteCursor& spec, ByteCursor& impl, std::vector<std::string>& out) {
+  const auto want = Codec<T>::decode(spec);
+  const auto got = Codec<T>::decode(impl);
+  if (!want || !got) return false;
+  Diff<T>::of(root, *want, *got, out);
+  return true;
+}
+
+template <class H>
+[[nodiscard]] std::string describe_head(const Bytes& spec, const Bytes& impl) {
+  if (spec.empty() || impl.empty()) return "init";
+  if (spec[0] != impl[0]) return spec[0] == 0 ? "init (spec accepts, impl rejects)" : "init (spec rejects, impl accepts)";
+  ByteCursor want(std::span<const std::uint8_t>(spec).subspan(1));
+  ByteCursor got(std::span<const std::uint8_t>(impl).subspan(1));
+  std::vector<std::string> fields;
+  static_cast<void>(spec[0] == 0 ? diff_next<typename H::Observable>("observe", want, got, fields)
+                                 : diff_next<typename H::InitError>("error", want, got, fields));
+  return "init: " + join(fields);
+}
+
+template <class H>
+[[nodiscard]] std::string op_label(const Trace<H>& trace, std::size_t step) {
+  if (step == 0 || step > trace.ops.size()) return "init";
+  return Label<typename H::Op>::of(trace.ops[step - 1]);
+}
+
+template <class H>
+[[nodiscard]] std::string describe_step(const Trace<H>& trace, std::size_t step, const Bytes& spec, const Bytes& impl) {
+  ByteCursor want(spec);
+  ByteCursor got(impl);
+  std::vector<std::string> fields;
+  static_cast<void>(diff_next<typename H::Response>("response", want, got, fields) &&
+                    diff_next<typename H::Observable>("observe", want, got, fields));
+  return op_label(trace, step) + ": " + join(fields);
+}
+
+template <class H>
+[[nodiscard]] Verdict fault_at(const Trace<H>& trace, int code, std::size_t step) {
+  return {code, step, op_label(trace, step) + ": " + verdict_name(code)};
+}
 
 inline Bytes g_current;
 inline std::string g_artifact;
@@ -556,29 +607,30 @@ template <class H, class Impl>
   Bytes cfg;
   append(cfg, trace.config);
   const std::int32_t status = oracle.init(cfg);
-  if (status != STYX_OK && status != STYX_INIT_REJECTED) return {kOracleError, 0};
+  if (status != STYX_OK && status != STYX_INIT_REJECTED) return {kOracleError, 0, {}};
   Bytes expected_head{status == STYX_OK ? std::uint8_t{0} : std::uint8_t{1}};
-  if (oracle.observe(expected_head) != STYX_OK) return {kOracleError, 0};
+  if (oracle.observe(expected_head) != STYX_OK) return {kOracleError, 0, {}};
 
   auto created = Impl::create(trace.config);
   if (!created) {
     Bytes actual_head{1};
     append(actual_head, created.error());
-    return actual_head == expected_head ? Verdict{kPass, 0} : Verdict{kMismatch, 0};
+    if (actual_head == expected_head) return {};
+    return {kMismatch, 0, describe_head<H>(expected_head, actual_head)};
   }
-  if (status != STYX_OK) return {kMismatch, 0};
+  if (status != STYX_OK) return {kMismatch, 0, describe_head<H>(expected_head, Bytes{0})};
 
   Impl& machine = *created;
-  if (!check_whitebox_invariants(std::as_const(machine))) return {kInvariantFailed, 0};
+  if (!check_whitebox_invariants(std::as_const(machine))) return fault_at(trace, kInvariantFailed, 0);
   typename H::Observable obs0{};
   {
     AllocGuard guard;
     obs0 = std::as_const(machine).observe();
   }
-  if (thread_forbidden_allocs() > 0) return {kAllocForbidden, 0};
+  if (thread_forbidden_allocs() > 0) return fault_at(trace, kAllocForbidden, 0);
   Bytes actual_head{0};
   append(actual_head, obs0);
-  if (actual_head != expected_head) return {kMismatch, 0};
+  if (actual_head != expected_head) return {kMismatch, 0, describe_head<H>(expected_head, actual_head)};
 
   for (std::size_t i = 0; i < trace.ops.size(); ++i) {
     const auto& op = trace.ops[i];
@@ -589,23 +641,32 @@ template <class H, class Impl>
       resp = machine.step(op);
       obs = std::as_const(machine).observe();
     }
-    if (thread_forbidden_allocs() > 0) return {kAllocForbidden, i + 1};
-    if (!check_whitebox_invariants(std::as_const(machine))) return {kInvariantFailed, i + 1};
+    if (thread_forbidden_allocs() > 0) return fault_at(trace, kAllocForbidden, i + 1);
+    if (!check_whitebox_invariants(std::as_const(machine))) return fault_at(trace, kInvariantFailed, i + 1);
 
     Bytes payload;
     append(payload, op);
     append(payload, resp);
     Bytes verdict;
-    if (oracle.step(payload, verdict) != STYX_OK) return {kOracleError, i + 1};
-    if (verdict.size() != 1 || verdict[0] != 1) return {kMismatch, i + 1};
+    if (oracle.step(payload, verdict) != STYX_OK) return {kOracleError, i + 1, {}};
+    if (verdict.size() != 1 || verdict[0] != 1) {
+      return {kMismatch, i + 1,
+              op_label(trace, i + 1) + ": response rejected (impl " + Sketch<typename H::Response>::of(resp) + ")"};
+    }
 
     Bytes expected_obs;
-    if (oracle.observe(expected_obs) != STYX_OK) return {kOracleError, i + 1};
+    if (oracle.observe(expected_obs) != STYX_OK) return {kOracleError, i + 1, {}};
     Bytes actual_obs;
     append(actual_obs, obs);
-    if (actual_obs != expected_obs) return {kMismatch, i + 1};
+    if (actual_obs != expected_obs) {
+      std::vector<std::string> fields;
+      ByteCursor want(expected_obs);
+      ByteCursor got(actual_obs);
+      static_cast<void>(diff_next<typename H::Observable>("observe", want, got, fields));
+      return {kMismatch, i + 1, op_label(trace, i + 1) + ": " + join(fields)};
+    }
   }
-  return {kPass, 0};
+  return {};
 }
 
 template <class H, class Impl>
@@ -618,15 +679,17 @@ template <class H, class Impl>
     }
   }
   const auto oracle = run_oracle(trace);
-  if (!oracle) return {kOracleError, 0};
+  if (!oracle) return {kOracleError, 0, {}};
   const ImplRun impl = run_impl_checked<H, Impl>(trace, [](const Bytes&) {});
-  if (impl.fault != kPass) return {impl.fault, impl.fault_step};
+  if (impl.fault != kPass) return fault_at(trace, impl.fault, impl.fault_step);
   const std::size_t n = std::min(impl.segs.size(), oracle->size());
   for (std::size_t i = 0; i < n; ++i) {
-    if (impl.segs[i] != (*oracle)[i]) return {kMismatch, i};
+    if (impl.segs[i] == (*oracle)[i]) continue;
+    return {kMismatch, i,
+            i == 0 ? describe_head<H>((*oracle)[0], impl.segs[0]) : describe_step(trace, i, (*oracle)[i], impl.segs[i])};
   }
-  if (impl.segs.size() != oracle->size()) return {kMismatch, n};
-  return {kPass, 0};
+  if (impl.segs.size() != oracle->size()) return {kMismatch, n, op_label(trace, n) + ": stopped early"};
+  return {};
 }
 
 inline std::string hex(const Bytes& bytes) {
@@ -700,8 +763,8 @@ void load_known_failures() {
 template <class H, class Impl>
 class Shrinker {
  public:
-  Shrinker(Trace<H> trace, int code, std::string scratch)
-      : best_(std::move(trace)), code_(code), scratch_(std::move(scratch)) {}
+  Shrinker(Trace<H> trace, int code, std::string scratch, std::string cls = {})
+      : best_(std::move(trace)), code_(code), scratch_(std::move(scratch)), cls_(std::move(cls)) {}
 
   Shrinker(Trace<H> trace, std::function<bool(const Trace<H>&)> keeps)
       : best_(std::move(trace)), code_(kCrash), keeps_(std::move(keeps)) {}
@@ -726,7 +789,8 @@ class Shrinker {
     ++tried_;
     if (keeps_) return keeps_(t);
     if (is_in_process_shrinkable(code_)) {
-      return judge<H, Impl>(t).code == code_;
+      const Verdict v = judge<H, Impl>(t);
+      return v.code == code_ && (cls_.empty() || v.cls == cls_);
     }
     write_file(scratch_, encode_trace(t));
     return replay_out_of_process(scratch_) == code_;
@@ -875,6 +939,7 @@ class Shrinker {
   Trace<H> best_;
   int code_;
   std::string scratch_;
+  std::string cls_;
   std::function<bool(const Trace<H>&)> keeps_;
   std::size_t tried_ = 0;
 };
@@ -895,8 +960,13 @@ int shrink_and_report(const Bytes& original, const std::string& out_path) {
     return kMismatch;
   }
   std::size_t divergence = trace->ops.size();
-  if (is_in_process_shrinkable(code)) divergence = judge<H, Impl>(*trace).step;
-  Shrinker<H, Impl> shrinker(*trace, code, scratch);
+  std::string cls;
+  if (is_in_process_shrinkable(code)) {
+    Verdict v = judge<H, Impl>(*trace);
+    divergence = v.step;
+    cls = std::move(v.cls);
+  }
+  Shrinker<H, Impl> shrinker(*trace, code, scratch, cls);
   const Trace<H>& best = shrinker.run(divergence);
   const Bytes shrunk = encode_trace(best);
   write_file(out_path, shrunk);
@@ -904,7 +974,77 @@ int shrink_and_report(const Bytes& original, const std::string& out_path) {
   std::printf("styx shrink: exit %d, %zu ops -> shrunk to %zu op(s) after %zu candidates\n", code,
               trace->ops.size(), best.ops.size(), shrinker.candidates());
   std::printf("styx shrink: minimal trace %s written to %s\n", hex(shrunk).c_str(), out_path.c_str());
+  if (!cls.empty()) std::printf("styx shrink: failure class %s\n", cls.c_str());
   return code;
+}
+
+class FailureIndex {
+ public:
+  explicit FailureIndex(std::filesystem::path dir) : dir_(std::move(dir)) {
+    std::ifstream in(dir_ / "index.tsv");
+    for (std::string line; std::getline(in, line);) {
+      const std::size_t tab = line.find('\t');
+      if (tab == std::string::npos) continue;
+      const std::string id = line.substr(0, tab);
+      classes_.insert(line.substr(tab + 1, line.find('\t', tab + 1) - tab - 1));
+      if (const auto bytes = read_file((dir_ / (id + ".trace.min")).string())) ids_.try_emplace(*bytes, id);
+    }
+  }
+
+  void record(const Bytes& minimal, const std::string& cls, const std::set<std::string>& actions) {
+    const auto [at, fresh] = ids_.try_emplace(minimal, std::to_string(ids_.size() + 1));
+    if (fresh) write_file((dir_ / (at->second + ".trace.min")).string(), minimal);
+    classes_.insert(cls);
+    std::ofstream(dir_ / "index.tsv", std::ios::app) << at->second << '\t' << cls << '\t' << join({actions.begin(), actions.end()}) << '\n';
+  }
+
+  [[nodiscard]] std::size_t classes() const noexcept { return classes_.size(); }
+
+ private:
+  std::filesystem::path dir_;
+  std::map<Bytes, std::string> ids_;
+  std::set<std::string> classes_;
+};
+
+template <class H, class Impl>
+int collect(std::uint64_t seed, std::uint64_t runs, std::uint64_t max_ops, const std::string& dir, std::uint64_t limit) {
+  install_alloc_hook_once();
+  load_known_failures<H>();
+  FailureIndex index(dir);
+  SplitMix64 rng(seed);
+  std::uint64_t failing = 0;
+  std::uint64_t known = 0;
+  std::uint64_t run = 0;
+  int first = kPass;
+  for (; run < runs && index.classes() < limit; ++run) {
+    const Trace<H> trace = arbitrary_trace<H>(rng, static_cast<std::size_t>(max_ops));
+    const Verdict v = judge<H, Impl>(trace);
+    if (v.code == kPass) continue;
+    if (!is_in_process_shrinkable(v.code)) {
+      write_file(g_artifact, g_current);
+      return v.code;
+    }
+    Shrinker<H, Impl> shrinker(trace, v.code, {}, v.cls);
+    const Trace<H>& best = shrinker.run(v.step);
+    const Bytes minimal = encode_trace(best);
+    if (std::find(g_known_ops.begin(), g_known_ops.end(), minimal) != g_known_ops.end()) {
+      ++known;
+      continue;
+    }
+    ++failing;
+    if (first == kPass) first = v.code;
+    std::set<std::string> actions;
+    for (const auto& op : best.ops) actions.insert(Label<typename H::Op>::of(op));
+    index.record(minimal, v.cls, actions);
+  }
+  std::printf("styx check: %llu traces, %llu failed (seed %llu)\n", static_cast<unsigned long long>(run),
+              static_cast<unsigned long long>(failing), static_cast<unsigned long long>(seed));
+  if (run < runs) {
+    std::printf("styx check: stopped at %zu failure groups with %llu traces left; raise --keep-going to run them\n",
+                index.classes(), static_cast<unsigned long long>(runs - run));
+  }
+  if (known > 0) std::printf("styx check: %llu traces hit known failures\n", static_cast<unsigned long long>(known));
+  return first;
 }
 
 [[nodiscard]] inline std::optional<std::uint64_t> parse_u64(std::string_view sv) {
@@ -1194,6 +1334,8 @@ int main(int argc, char** argv) {
   std::optional<std::string> replay_workload_path;
   std::optional<std::string> shrink_workload_path;
   std::string history_out;
+  std::string collect_dir;
+  std::uint64_t collect_limit = 0;
   int diff_mode = 0;
   std::uint64_t diff_p0 = 0;
   std::uint64_t diff_p1 = 0;
@@ -1222,6 +1364,14 @@ int main(int argc, char** argv) {
         diff_file = std::string(args[i + 3]);
         ++i;
       }
+      i += 2;
+      continue;
+    }
+    if (a == "--collect" && i + 2 < args.size()) {
+      const auto limit = parse_u64(args[i + 2]);
+      if (!limit) return kUsage;
+      collect_dir = std::string(args[i + 1]);
+      collect_limit = *limit;
       i += 2;
       continue;
     }
@@ -1346,6 +1496,7 @@ int main(int argc, char** argv) {
     if (!bytes) return kUsage;
     return shrink_and_report<H, Impl>(*bytes, *shrink_path + ".min");
   }
+  if (!collect_dir.empty()) return collect<H, Impl>(seed, runs, max_ops, collect_dir, collect_limit);
   install_alloc_hook_once();
   load_known_failures<H>();
   SplitMix64 rng(seed);
@@ -1356,7 +1507,7 @@ int main(int argc, char** argv) {
     if (v.code == kPass) continue;
     if (!g_known_ops.empty() && is_in_process_shrinkable(v.code)) {
       const Bytes original = encode_trace(trace);
-      Shrinker<H, Impl> quick(trace, v.code, g_artifact + ".candidate");
+      Shrinker<H, Impl> quick(trace, v.code, g_artifact + ".candidate", v.cls);
       const Bytes canonical = encode_trace(quick.run(v.step));
       g_current = original;
       if (std::find(g_known_ops.begin(), g_known_ops.end(), canonical) != g_known_ops.end()) {

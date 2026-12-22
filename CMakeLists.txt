@@ -260,7 +260,19 @@ add_test(NAME m3_keep_going_reports_distinct_failures COMMAND styx check Csv.spe
          --type styx_test::Csv -D CSV_DROP_LAST_MUTANT -D CSV_SEVEN_MUTANT --backend prng --runs 2000 --keep-going 2
          --work ${CMAKE_BINARY_DIR}/m3/keep_going)
 set_tests_properties(m3_keep_going_reports_distinct_failures PROPERTIES
-  PASS_REGULAR_EXPRESSION "styx: 2 distinct minimal failure\\(s\\)" FIXTURES_SETUP spec_known)
+  PASS_REGULAR_EXPRESSION "failure group 1: Op: response .*op 1  { xs := \\[7\\] }.*also in group 1, possibly from another cause\n  [0-9]+.trace.min  [0-9]+x  { xs := \\[100\\] }.*styx: 2 distinct minimal failure\\(s\\) in 1 group\\(s\\)"
+  FIXTURES_SETUP spec_known)
+add_test(NAME m3_keep_going_separates_crash_from_mismatch COMMAND styx check Csv.spec
+         --spec-root ${PROJECT_SOURCE_DIR}/cpp/testdata/spec_input --impl ${PROJECT_SOURCE_DIR}/cpp/testdata/spec_input/csv.hpp
+         --type styx_test::Csv -D CSV_CRASH_MUTANT -D CSV_SEVEN_MUTANT --backend prng --runs 2000 --keep-going 2
+         --work ${CMAKE_BINARY_DIR}/m3/keep_going_crash)
+set_tests_properties(m3_keep_going_separates_crash_from_mismatch PROPERTIES
+  PASS_REGULAR_EXPRESSION "most frequent first\n.*Op: response\n.*exit 79: crash or uncaught exception.*2 group\\(s\\)|most frequent first\n.*exit 79: crash or uncaught exception.*Op: response\n.*2 group\\(s\\)")
+add_test(NAME m3_keep_going_groups_by_field_and_action COMMAND styx check Styx.OrderBook.spec --impl ${PROJECT_SOURCE_DIR}/cpp/order_book.hpp
+         --type styx::order_book::OrderBook -D STYX_M4_MUTANT --backend prng --runs 2000 --keep-going 50
+         --work ${CMAKE_BINARY_DIR}/m3/keep_going_fields)
+set_tests_properties(m3_keep_going_groups_by_field_and_action PROPERTIES
+  PASS_REGULAR_EXPRESSION "most frequent first\n.*limit: response.*cancel: response.*styx: [1-9][0-9]+ distinct minimal failure\\(s\\) in 11 group\\(s\\)")
 add_test(NAME m3_known_skips_failures COMMAND styx check Csv.spec
          --spec-root ${PROJECT_SOURCE_DIR}/cpp/testdata/spec_input --impl ${PROJECT_SOURCE_DIR}/cpp/testdata/spec_input/csv.hpp
          --type styx_test::Csv -D CSV_SEVEN_MUTANT --backend prng --runs 2000
