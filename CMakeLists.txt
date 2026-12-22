@@ -303,6 +303,12 @@ add_test(NAME m3_known_skips_failures_whose_shrink_crashes COMMAND styx check Cs
          --known ${CMAKE_BINARY_DIR}/m3/keep_going/distinct --work ${CMAKE_BINARY_DIR}/m3/known_crash)
 set_tests_properties(m3_known_skips_failures_whose_shrink_crashes PROPERTIES
   PASS_REGULAR_EXPRESSION "most frequent first\n  group 1  [0-9]+x  exit 79" FIXTURES_REQUIRED spec_known)
+add_test(NAME m3_known_keeps_failure_whose_shrink_is_killed COMMAND styx check Csv.spec
+         --spec-root ${PROJECT_SOURCE_DIR}/cpp/testdata/spec_input --impl ${PROJECT_SOURCE_DIR}/cpp/testdata/spec_input/csv.hpp
+         --type styx_test::Csv -D CSV_DROP_LAST_MUTANT -D CSV_KILL_ON_SHRINK_MUTANT --backend prng --runs 2000 --keep-going 3
+         --known ${CMAKE_BINARY_DIR}/m3/keep_going/distinct --work ${CMAKE_BINARY_DIR}/m3/known_kill)
+set_tests_properties(m3_known_keeps_failure_whose_shrink_is_killed PROPERTIES
+  PASS_REGULAR_EXPRESSION "exit 137: stopped while shrinking a known failure\n.*styx: search incomplete" FIXTURES_REQUIRED spec_known)
 add_test(NAME m3_diff_agreeing_impls COMMAND styx check Csv.spec
          --spec-root ${PROJECT_SOURCE_DIR}/cpp/testdata/spec_input --impl ${PROJECT_SOURCE_DIR}/cpp/testdata/spec_input/csv.hpp
          --type styx_test::Csv --impl-b ${PROJECT_SOURCE_DIR}/cpp/testdata/spec_input/csv.hpp --type-b styx_test::Csv

@@ -1069,7 +1069,9 @@ int run_collect(const Options& o, const fs::path& driver, const fs::path& lake_d
       std::string cls = read_text(dir / "pending.class");
       cls.erase(std::min(cls.find('\n'), cls.size()));
       const std::string pending = read_text(dir / "pending.trace");
-      if (is_known(o.known, pending)) {
+      const bool triaged = is_known(o.known, pending);
+      if (triaged && !fs::exists(art)) cls = "exit " + std::to_string(rc) + ": stopped while shrinking a known failure";
+      if (triaged && fs::exists(art)) {
         std::ofstream(dir / "known.txt", std::ios::app) << cls << '\n';
       } else {
         add_minimal(dir, pending, [&](const std::string&) { return cls; });
