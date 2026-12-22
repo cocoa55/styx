@@ -782,6 +782,8 @@ class Shrinker {
     return best_;
   }
 
+  [[nodiscard]] const std::map<std::string, Trace<H>>& others() const noexcept { return others_; }
+
   void save_progress_to(std::string path) { progress_ = std::move(path); }
 
   [[nodiscard]] std::size_t candidates() const noexcept { return tried_; }
@@ -792,7 +794,9 @@ class Shrinker {
     if (keeps_) return keeps_(t);
     if (is_in_process_shrinkable(code_)) {
       const Verdict v = judge<H, Impl>(t);
-      return v.code == code_ && (cls_.empty() || v.cls == cls_);
+      if (v.code == code_ && (cls_.empty() || v.cls == cls_)) return true;
+      if (is_in_process_shrinkable(v.code)) others_.try_emplace(v.cls, t);
+      return false;
     }
     write_file(scratch_, encode_trace(t));
     return replay_out_of_process(scratch_) == code_;
@@ -944,6 +948,7 @@ class Shrinker {
   std::string scratch_;
   std::string cls_;
   std::string progress_;
+  std::map<std::string, Trace<H>> others_;
   std::function<bool(const Trace<H>&)> keeps_;
   std::size_t tried_ = 0;
 };
@@ -993,6 +998,8 @@ class FailureIndex {
       classes_.insert(line.substr(tab + 1, line.find('\t', tab + 1) - tab - 1));
       if (const auto bytes = read_file((dir_ / (id + ".trace.min")).string())) ids_.try_emplace(*bytes, id);
     }
+    std::ifstream sides(dir_ / "side.tsv");
+    for (std::string line; std::getline(sides, line);) sides_.insert(line.substr(std::min(line.find('\t'), line.size() - 1) + 1));
   }
 
   void record(const Bytes& minimal, const std::string& cls, const std::set<std::string>& actions) {
@@ -1000,6 +1007,13 @@ class FailureIndex {
     if (fresh) write_file((dir_ / (at->second + ".trace.min")).string(), minimal);
     classes_.insert(cls);
     std::ofstream(dir_ / "index.tsv", std::ios::app) << at->second << '\t' << cls << '\t' << join({actions.begin(), actions.end()}) << '\n';
+  }
+
+  void record_side(const Bytes& trace, const std::string& cls) {
+    if (classes_.contains(cls) || !sides_.insert(cls).second) return;
+    const std::string name = "side-" + std::to_string(sides_.size()) + ".trace";
+    write_file((dir_ / name).string(), trace);
+    std::ofstream(dir_ / "side.tsv", std::ios::app) << name << '\t' << cls << '\n';
   }
 
   [[nodiscard]] std::string begin(const Bytes& original, const std::string& cls) const {
@@ -1020,6 +1034,7 @@ class FailureIndex {
   std::filesystem::path dir_;
   std::map<Bytes, std::string> ids_;
   std::set<std::string> classes_;
+  std::set<std::string> sides_;
 };
 
 template <class H, class Impl>
@@ -1043,6 +1058,7 @@ int collect(std::uint64_t seed, std::uint64_t runs, std::uint64_t max_ops, const
     Shrinker<H, Impl> shrinker(trace, v.code, {}, v.cls);
     shrinker.save_progress_to(index.begin(encode_trace(trace), v.cls));
     const Trace<H>& best = shrinker.run(v.step);
+    for (const auto& [cls, other] : shrinker.others()) index.record_side(encode_trace(other), cls);
     const Bytes minimal = encode_trace(best);
     if (std::find(g_known_ops.begin(), g_known_ops.end(), minimal) != g_known_ops.end()) {
       ++known;
@@ -1056,7 +1072,7 @@ int collect(std::uint64_t seed, std::uint64_t runs, std::uint64_t max_ops, const
     index.record(minimal, v.cls, actions);
     index.end();
   }
-  std::printf("styx check: %llu traces, %llu failed (seed %llu)\n", static_cast<unsigned long long>(run),
+  std::printf("styx check: %llu traces, %llu failures (seed %llu)\n", static_cast<unsigned long long>(run),
               static_cast<unsigned long long>(failing), static_cast<unsigned long long>(seed));
   if (known > 0) std::printf("styx check: %llu traces hit known failures\n", static_cast<unsigned long long>(known));
   return first;

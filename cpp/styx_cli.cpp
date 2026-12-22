@@ -936,13 +936,13 @@ void report_groups(const Options& o, const fs::path& driver, const fs::path& lak
     auto& group = groups[g];
     distinct += group.members.size();
     for (auto& m : group.members) std::getline(in, m.text);
-    all << "group " << g + 1 << ": " << group.cls << " (" << group.hits << " failing traces)\n";
+    all << "group " << g + 1 << ": " << group.cls << " (" << group.hits << " failures)\n";
     for (const auto& m : group.members) all << "  " << m.id << ".trace.min  " << m.hits << "x  " << m.text << '\n';
   }
   all.close();
   for (std::size_t g = 0; g < groups.size(); ++g) {
     const auto& group = groups[g];
-    std::printf("styx: failure group %zu: %s (%zu failing traces, %zu distinct minimal)\n", g + 1, group.cls.c_str(),
+    std::printf("styx: failure group %zu: %s (%zu failures, %zu distinct minimal)\n", g + 1, group.cls.c_str(),
                 group.hits, group.members.size());
     const fs::path lead = dir / (group.members.front().id + ".trace.min");
     if (group.cls.starts_with("exit 80:")) {
@@ -973,6 +973,27 @@ void report_groups(const Options& o, const fs::path& driver, const fs::path& lak
   }
   std::printf("styx: %zu distinct minimal failure(s) in %zu group(s), listed in %s\n", distinct, groups.size(),
               (dir / "groups.txt").c_str());
+}
+
+void report_sides(const fs::path& dir) {
+  constexpr std::size_t kListed = 10;
+  const auto groups = read_groups(dir);
+  std::vector<std::string> sides;
+  std::ifstream in(dir / "side.tsv");
+  for (std::string line; std::getline(in, line);) {
+    const auto tab = line.find('\t');
+    if (tab == std::string::npos) continue;
+    if (std::ranges::find(groups, line.substr(tab + 1), &FailureGroup::cls) != groups.end()) continue;
+    sides.push_back(line.replace(tab, 1, "  "));
+  }
+  if (sides.empty()) return;
+  std::ofstream all(dir / "groups.txt", std::ios::app);
+  all << "seen only while shrinking\n";
+  for (const auto& side : sides) all << "  " << side << '\n';
+  std::printf("styx: %zu more failure class(es) seen only while shrinking, not counted above; each is a side effect or another bug\n",
+              sides.size());
+  for (std::size_t i = 0; i < std::min(sides.size(), kListed); ++i) std::printf("  %s\n", sides[i].c_str());
+  if (sides.size() > kListed) std::printf("  %zu more in %s\n", sides.size() - kListed, (dir / "groups.txt").c_str());
 }
 
 std::string exit_name(int rc) {
@@ -1006,6 +1027,11 @@ void add_minimal(const fs::path& dir, const std::string& minimal, F class_of) {
 int run_collect(const Options& o, const fs::path& driver, const fs::path& lake_dir, const fs::path& work) {
   const fs::path dir = work / "distinct";
   std::error_code ec;
+  for (const auto& known : o.known) {
+    if (!fs::equivalent(known, dir, ec)) continue;
+    std::fprintf(stderr, "styx: --known %s would be overwritten by this run; copy it elsewhere first\n", known.c_str());
+    return kUsage;
+  }
   fs::remove_all(dir, ec);
   fs::create_directories(dir);
   const std::uint64_t base = std::stoull(o.seed);
@@ -1020,15 +1046,15 @@ int run_collect(const Options& o, const fs::path& driver, const fs::path& lake_d
                         o.max_ops, "--artifact", art.string(), "--collect", dir.string(), std::to_string(o.keep_going)},
                        std::nullopt, known_env(o.known, {}));
     if (first == 0) first = rc;
-    if (!fs::exists(art)) {
-      finished = rc == 0 || rc == 1 || rc == 4 || rc == 5;
-      break;
-    }
     if (fs::exists(dir / "pending.trace")) {
       std::string cls = read_text(dir / "pending.class");
       cls.erase(std::min(cls.find('\n'), cls.size()));
       add_minimal(dir, read_text(dir / "pending.trace"), [&](const std::string&) { return cls; });
       fs::remove(dir / "pending.trace", ec);
+    }
+    if (!fs::exists(art)) {
+      finished = rc == 0 || rc == 1 || rc == 4 || rc == 5;
+      break;
     }
     static_cast<void>(run({driver.string(), "--shrink", art.string()}));
     add_minimal(dir, read_text(fs::exists(art_min) ? art_min : art), [&](const std::string& id) {
@@ -1038,9 +1064,13 @@ int run_collect(const Options& o, const fs::path& driver, const fs::path& lake_d
   }
   fs::remove(dir / "attempt.trace", ec);
   fs::remove(dir / "attempt.trace.min", ec);
-  if (first == 0) return 0;
+  if (first == 0) {
+    report_sides(dir);
+    return 0;
+  }
   gate(4, "differential fuzz", first);
   report_groups(o, driver, lake_dir, dir);
+  report_sides(dir);
   if (read_groups(dir).size() >= o.keep_going) {
     std::printf("styx: search incomplete: it stopped at the --keep-going limit of %zu groups; other failures may remain\n",
                 o.keep_going);
@@ -1196,6 +1226,7 @@ int check(const Options& o) {
 
   if (o.keep_going > 1 && o.backend != "libfuzzer") {
     rc = run_collect(o, driver, lake_dir, work);
+    if (rc != 0 && wants_fuzzer) std::printf("styx: the libFuzzer pass did not run, because the PRNG pass found failures\n");
     if (rc != 0) return rc;
     if (o.backend == "hybrid" && !o.known.empty()) {
       std::printf("styx: --known applies to the PRNG backend; skipping the libFuzzer pass\n");

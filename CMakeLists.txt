@@ -274,11 +274,17 @@ add_test(NAME m3_keep_going_keeps_failure_when_shrinking_crashes COMMAND styx ch
          --work ${CMAKE_BINARY_DIR}/m3/keep_going_shrink_crash)
 set_tests_properties(m3_keep_going_keeps_failure_when_shrinking_crashes PROPERTIES
   PASS_REGULAR_EXPRESSION "most frequent first\n.*Op: response\n.*styx: search incomplete")
+add_test(NAME m3_keep_going_keeps_failure_when_shrinking_is_killed COMMAND styx check Csv.spec
+         --spec-root ${PROJECT_SOURCE_DIR}/cpp/testdata/spec_input --impl ${PROJECT_SOURCE_DIR}/cpp/testdata/spec_input/csv.hpp
+         --type styx_test::Csv -D CSV_DROP_LAST_MUTANT -D CSV_KILL_ON_SHRINK_MUTANT --backend prng --runs 2000 --keep-going 3
+         --work ${CMAKE_BINARY_DIR}/m3/keep_going_shrink_kill)
+set_tests_properties(m3_keep_going_keeps_failure_when_shrinking_is_killed PROPERTIES
+  PASS_REGULAR_EXPRESSION "most frequent first\n.*Op: response\n.*styx: search incomplete")
 add_test(NAME m3_keep_going_groups_by_field_and_action COMMAND styx check Styx.OrderBook.spec --impl ${PROJECT_SOURCE_DIR}/cpp/order_book.hpp
          --type styx::order_book::OrderBook -D STYX_M4_MUTANT --backend prng --runs 2000 --keep-going 50
          --work ${CMAKE_BINARY_DIR}/m3/keep_going_fields)
 set_tests_properties(m3_keep_going_groups_by_field_and_action PROPERTIES
-  PASS_REGULAR_EXPRESSION "most frequent first\n.*limit: response.*cancel: response.*styx: [1-9][0-9]+ distinct minimal failure\\(s\\) in 11 group\\(s\\)")
+  PASS_REGULAR_EXPRESSION "most frequent first\n.*limit: response.*cancel: response.*styx: [1-9][0-9]+ distinct minimal failure\\(s\\) in 11 group\\(s\\).*seen only while shrinking, not counted above.*side-[0-9]+.trace  ")
 add_test(NAME m3_known_skips_failures COMMAND styx check Csv.spec
          --spec-root ${PROJECT_SOURCE_DIR}/cpp/testdata/spec_input --impl ${PROJECT_SOURCE_DIR}/cpp/testdata/spec_input/csv.hpp
          --type styx_test::Csv -D CSV_SEVEN_MUTANT --backend prng --runs 2000
