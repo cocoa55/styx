@@ -439,6 +439,13 @@ add_test(NAME m5_out_of_tree_source_check COMMAND styx check Tally.spec --spec-r
          --work ${CMAKE_BINARY_DIR}/m5/oot_source)
 set_tests_properties(m5_out_of_tree_source_check PROPERTIES
   PASS_REGULAR_EXPRESSION "gate 4/4 differential fuzz: ok")
+foreach(known "" /distinct /undocumented)
+  file(MAKE_DIRECTORY ${CMAKE_BINARY_DIR}/m3/known_inside${known})
+  add_test(NAME cli_rejects_known_inside_work${known} COMMAND styx check Styx.RingBuffer.spec --impl x.hpp --type T
+           --known ${CMAKE_BINARY_DIR}/m3/known_inside${known} --work ${CMAKE_BINARY_DIR}/m3/known_inside)
+  set_tests_properties(cli_rejects_known_inside_work${known} PROPERTIES
+    PASS_REGULAR_EXPRESSION "would be overwritten by this run")
+endforeach()
 add_test(NAME cli_rejects_missing_include_dir COMMAND styx check Styx.RingBuffer.spec --impl x.hpp --type T -I no/such/dir
          --work ${CMAKE_BINARY_DIR}/m3/no_dir)
 set_tests_properties(cli_rejects_missing_include_dir PROPERTIES
