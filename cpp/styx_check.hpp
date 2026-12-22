@@ -34,7 +34,6 @@
 #include <span>
 #include <string>
 #include <string_view>
-#include <tuple>
 #include <typeinfo>
 #include <utility>
 #include <vector>
@@ -1100,18 +1099,24 @@ int shrink_and_report(const Bytes& original, const std::string& out_path, const 
   return code;
 }
 
-template <class H, class Impl>
-void note_undocumented(std::optional<FailureIndex>& gaps, Trace<H>& trace, Verdict& v) {
+template <class H, class Impl, class Sink>
+void note_undocumented(std::optional<FailureIndex>& gaps, const Trace<H>& trace, const Verdict& v, Sink failed) {
   if (!v.undocumented || !gaps || gaps->count_again(v.cls)) return;
-  std::optional<std::pair<Trace<H>, Verdict>> failure;
+  std::set<std::string> seen;
   Shrinker<H, Impl> shrinker(trace, [&](const Trace<H>& t) {
     const Verdict got = judge<H, Impl>(t);
-    if (got.code != kPass && !failure) failure.emplace(t, got);
+    if (got.code != kPass && (seen.insert(got.cls).second || !g_known_ops.empty())) failed(t, got);
     return got.undocumented && got.cls == v.cls;
   });
   gaps->record(encode_trace(shrinker.run(v.step)), v.cls, {});
-  if (failure) std::tie(trace, v) = *failure;
-  g_current = encode_trace(trace);
+}
+
+template <class T>
+[[nodiscard]] std::optional<T> take_last(std::vector<T>& items) {
+  if (items.empty()) return std::nullopt;
+  std::optional<T> item(std::move(items.back()));
+  items.pop_back();
+  return item;
 }
 
 template <class H, class Impl>
@@ -1125,10 +1130,16 @@ int collect(std::uint64_t seed, std::uint64_t runs, std::uint64_t max_ops, const
   std::uint64_t known = 0;
   std::uint64_t run = 0;
   int first = kPass;
-  for (; run < runs && index.classes() < limit; ++run) {
-    Trace<H> trace = arbitrary_trace<H>(rng, static_cast<std::size_t>(max_ops));
-    Verdict v = judge<H, Impl>(trace);
-    note_undocumented<H, Impl>(gaps, trace, v);
+  std::vector<Trace<H>> met_while_shrinking;
+  while ((run < runs || !met_while_shrinking.empty()) && index.classes() < limit) {
+    const std::optional<Trace<H>> met = take_last(met_while_shrinking);
+    if (!met) ++run;
+    const Trace<H> trace = met ? *met : arbitrary_trace<H>(rng, static_cast<std::size_t>(max_ops));
+    const Verdict v = judge<H, Impl>(trace);
+    note_undocumented<H, Impl>(gaps, trace, v, [&](const Trace<H>& t, const Verdict& failure) {
+      index.record_side(encode_trace(t), failure.cls);
+      met_while_shrinking.push_back(t);
+    });
     if (v.code == kPass) continue;
     if (!is_in_process_shrinkable(v.code)) {
       write_file(g_artifact, g_current);
@@ -1625,10 +1636,14 @@ int main(int argc, char** argv) {
   load_known_failures<H>();
   SplitMix64 rng(seed);
   std::uint64_t known = 0;
-  for (std::uint64_t run = 0; run < runs; ++run) {
-    Trace<H> trace = arbitrary_trace<H>(rng, static_cast<std::size_t>(max_ops));
-    Verdict v = judge<H, Impl>(trace);
-    note_undocumented<H, Impl>(gaps, trace, v);
+  std::uint64_t run = 0;
+  std::vector<Trace<H>> met_while_shrinking;
+  while (run < runs || !met_while_shrinking.empty()) {
+    const std::optional<Trace<H>> met = take_last(met_while_shrinking);
+    if (!met) ++run;
+    const Trace<H> trace = met ? *met : arbitrary_trace<H>(rng, static_cast<std::size_t>(max_ops));
+    const Verdict v = judge<H, Impl>(trace);
+    note_undocumented<H, Impl>(gaps, trace, v, [&](const Trace<H>& t, const Verdict&) { met_while_shrinking.push_back(t); });
     if (v.code == kPass) continue;
     if (!g_known_ops.empty() && is_in_process_shrinkable(v.code)) {
       const Bytes original = encode_trace(trace);
@@ -1642,7 +1657,7 @@ int main(int argc, char** argv) {
     }
     write_file(g_artifact, g_current);
     std::printf("styx check: %s at run %llu, step %zu (seed %llu); trace written to %s\n", verdict_name(v.code),
-                static_cast<unsigned long long>(run), v.step, static_cast<unsigned long long>(seed),
+                static_cast<unsigned long long>(run - 1), v.step, static_cast<unsigned long long>(seed),
                 g_artifact.c_str());
     if (!is_in_process_shrinkable(v.code)) return v.code;
     return shrink_and_report<H, Impl>(g_current, g_artifact + ".min");
