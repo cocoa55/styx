@@ -17,6 +17,7 @@
 #include <algorithm>
 #include <atomic>
 #include <charconv>
+#include <chrono>
 #include <filesystem>
 #include <functional>
 #include <csignal>
@@ -32,6 +33,7 @@
 #include <optional>
 #include <set>
 #include <span>
+#include <sstream>
 #include <string>
 #include <string_view>
 #include <typeinfo>
@@ -493,6 +495,7 @@ struct Verdict {
   std::size_t step = 0;
   std::string cls;
   bool undocumented = false;
+  bool refused = false;
 };
 
 [[nodiscard]] inline std::string join(const std::vector<std::string>& parts) {
@@ -653,7 +656,7 @@ template <class H, class Impl>
   if (!created) {
     Bytes actual_head{1};
     append(actual_head, created.error());
-    if (actual_head == expected_head) return {};
+    if (actual_head == expected_head) return {kPass, 0, {}, false, true};
     return {kMismatch, 0, describe_head<H>(expected_head, actual_head)};
   }
   if (status != STYX_OK) return {kMismatch, 0, describe_head<H>(expected_head, Bytes{0})};
@@ -729,7 +732,7 @@ template <class H, class Impl>
     return mismatch(i, describe_step(trace, i, (*oracle)[i], impl.segs[i]), silent_at(trace, i));
   }
   if (impl.segs.size() != oracle->size()) return {kMismatch, n, op_label(trace, n) + ": stopped early"};
-  return {};
+  return {kPass, 0, {}, false, !(*oracle)[0].empty() && (*oracle)[0][0] == 1U};
 }
 
 inline std::string hex(const Bytes& bytes) {
@@ -777,6 +780,71 @@ inline std::string hex(const Bytes& bytes) {
 }
 
 inline std::vector<Bytes> g_known_ops;
+
+class KnownClasses {
+ public:
+  KnownClasses() {
+    const char* listed = std::getenv("STYX_KNOWN_CLASSES");
+    if (listed == nullptr) return;
+    std::istringstream in(listed);
+    for (std::string cls; std::getline(in, cls);) hits_.try_emplace(cls, 0);
+  }
+
+  [[nodiscard]] bool skip(const Verdict& v) {
+    const auto at = is_in_process_shrinkable(v.code) ? hits_.find(v.cls) : hits_.end();
+    if (at == hits_.end()) return false;
+    ++at->second;
+    return true;
+  }
+
+  template <class Index>
+  void list_in(Index& index) const {
+    for (const auto& [cls, hits] : hits_) index.record_known(cls);
+  }
+
+  KnownClasses(const KnownClasses&) = delete;
+  KnownClasses& operator=(const KnownClasses&) = delete;
+  KnownClasses(KnownClasses&&) = delete;
+  KnownClasses& operator=(KnownClasses&&) = delete;
+
+  ~KnownClasses() {
+    for (const auto& [cls, hits] : hits_) {
+      std::printf("styx check: %llu traces skipped by --known-class: %s\n", static_cast<unsigned long long>(hits), cls.c_str());
+    }
+  }
+
+ private:
+  std::map<std::string, std::uint64_t> hits_;
+};
+
+class Progress {
+ public:
+  explicit Progress(std::uint64_t runs) : runs_(runs) {}
+
+  void count(const Verdict& v) { refused_ += v.refused ? 1U : 0U; }
+
+  void report() const {
+    if (refused_ == 0) return;
+    std::printf("styx check: %llu traces were refused at setup, so none of their actions ran\n",
+                static_cast<unsigned long long>(refused_));
+  }
+
+  void at(std::uint64_t run, std::uint64_t failing) {
+    const auto now = std::chrono::steady_clock::now();
+    if (now - shown_ < std::chrono::minutes(1)) return;
+    shown_ = now;
+    std::fprintf(stderr, "styx check: %llu of %llu traces after %lld min, %llu failures\n", static_cast<unsigned long long>(run),
+                 static_cast<unsigned long long>(runs_),
+                 static_cast<long long>(std::chrono::duration_cast<std::chrono::minutes>(now - start_).count()),
+                 static_cast<unsigned long long>(failing));
+  }
+
+ private:
+  std::uint64_t runs_;
+  std::uint64_t refused_ = 0;
+  std::chrono::steady_clock::time_point start_ = std::chrono::steady_clock::now();
+  std::chrono::steady_clock::time_point shown_ = start_;
+};
 
 template <class H>
 void load_known_failures() {
@@ -1130,8 +1198,12 @@ int collect(std::uint64_t seed, std::uint64_t runs, std::uint64_t max_ops, const
   std::uint64_t known = 0;
   std::uint64_t run = 0;
   int first = kPass;
+  KnownClasses skipped;
+  skipped.list_in(index);
+  Progress progress(runs);
   std::vector<std::pair<Trace<H>, Verdict>> met_while_shrinking;
   while ((run < runs || !met_while_shrinking.empty()) && index.classes() < limit) {
+    progress.at(run, failing);
     const auto met = take_last(met_while_shrinking);
     if (!met) ++run;
     const Trace<H> trace = met ? met->first : arbitrary_trace<H>(rng, static_cast<std::size_t>(max_ops));
@@ -1141,7 +1213,8 @@ int collect(std::uint64_t seed, std::uint64_t runs, std::uint64_t max_ops, const
       index.record_side(encode_trace(t), failure.cls);
       met_while_shrinking.emplace_back(t, failure);
     });
-    if (v.code == kPass) continue;
+    progress.count(v);
+    if (v.code == kPass || skipped.skip(v)) continue;
     if (!is_in_process_shrinkable(v.code)) {
       write_file(g_artifact, g_current);
       return v.code;
@@ -1167,6 +1240,7 @@ int collect(std::uint64_t seed, std::uint64_t runs, std::uint64_t max_ops, const
   std::printf("styx check: %llu traces, %llu failures (seed %llu)\n", static_cast<unsigned long long>(run),
               static_cast<unsigned long long>(failing), static_cast<unsigned long long>(seed));
   if (known > 0) std::printf("styx check: %llu traces hit known failures\n", static_cast<unsigned long long>(known));
+  progress.report();
   return first;
 }
 
@@ -1637,9 +1711,12 @@ int main(int argc, char** argv) {
   load_known_failures<H>();
   SplitMix64 rng(seed);
   std::uint64_t known = 0;
+  KnownClasses skipped;
+  Progress progress(runs);
   std::uint64_t run = 0;
   std::vector<std::pair<Trace<H>, Verdict>> met_while_shrinking;
   while (run < runs || !met_while_shrinking.empty()) {
+    progress.at(run, 0);
     const auto met = take_last(met_while_shrinking);
     if (!met) ++run;
     const Trace<H> trace = met ? met->first : arbitrary_trace<H>(rng, static_cast<std::size_t>(max_ops));
@@ -1648,7 +1725,8 @@ int main(int argc, char** argv) {
     note_undocumented<H, Impl>(gaps, trace, v, [&](const Trace<H>& t, const Verdict& failure) {
       met_while_shrinking.emplace_back(t, failure);
     });
-    if (v.code == kPass) continue;
+    progress.count(v);
+    if (v.code == kPass || skipped.skip(v)) continue;
     if (!g_known_ops.empty() && is_in_process_shrinkable(v.code)) {
       const Bytes original = encode_trace(trace);
       Shrinker<H, Impl> quick(trace, v.code, g_artifact + ".candidate", v.cls);
@@ -1669,6 +1747,7 @@ int main(int argc, char** argv) {
   std::printf("styx check: %llu traces, %s matches the Lean oracle\n", static_cast<unsigned long long>(runs),
               std::string(H::name).c_str());
   if (known > 0) std::printf("styx check: %llu traces hit known failures\n", static_cast<unsigned long long>(known));
+  progress.report();
   return kPass;
 }
 

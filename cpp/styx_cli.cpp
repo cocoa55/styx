@@ -1,15 +1,19 @@
 #include <fcntl.h>
 #include <spawn.h>
+#include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
 #include <algorithm>
+#include <array>
 #include <cctype>
 #include <cerrno>
 #include <charconv>
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <ctime>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
@@ -18,6 +22,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -66,11 +71,16 @@ struct Options {
   std::vector<std::string> defines;
   std::vector<std::string> includes;
   std::vector<std::string> links;
+  std::vector<std::string> sources;
+  std::vector<std::string> sources_b;
+  std::string stdlib = "libc++";
+  bool adapter = false;
   std::string impl_b;
   std::string type_b;
   std::vector<std::string> includes_b;
   std::vector<std::string> links_b;
   std::vector<std::string> known;
+  std::vector<std::string> known_classes;
 };
 
 pid_t spawn(const std::vector<std::string>& argv, const std::optional<std::string>& cwd = std::nullopt,
@@ -275,8 +285,113 @@ void write_text_if_changed(const fs::path& path, const std::string& text) {
   if (!out.good()) throw std::runtime_error("failed to write " + path.string());
 }
 
-bool gate(int n, const char* what, int rc) {
-  std::printf("styx gate %d/4 %s: %s\n", n, what, rc == 0 ? "ok" : "FAILED");
+bool changed_after(const std::string& file, const timespec& moment) {
+  struct stat info{};
+  if (stat(file.c_str(), &info) != 0) return true;
+#if defined(__APPLE__)
+  const timespec changed = info.st_ctimespec;
+#else
+  const timespec changed = info.st_ctim;
+#endif
+  return changed.tv_sec > moment.tv_sec || (changed.tv_sec == moment.tv_sec && changed.tv_nsec > moment.tv_nsec);
+}
+
+std::vector<std::string> parse_depfile(const std::string& text) {
+  std::vector<std::string> files;
+  std::string word;
+  for (std::size_t i = std::min(text.find(':'), text.size() - 1) + 1; i < text.size(); ++i) {
+    const char c = text[i];
+    const char next = i + 1 < text.size() ? text[i + 1] : '\n';
+    if ((c == '\\' && next != '\n') || (c == '$' && next == '$')) {
+      word.push_back(next);
+      ++i;
+    } else if (c == ' ' || c == '\n' || c == '\\') {
+      if (!word.empty()) files.push_back(std::exchange(word, {}));
+    } else {
+      word.push_back(c);
+    }
+  }
+  return files;
+}
+
+bool has_own_content(const std::string& library) {
+  std::array<char, 8> head{};
+  std::ifstream(library, std::ios::binary).read(head.data(), head.size());
+  const std::string_view magic(head.data(), head.size());
+  return magic == "!<arch>\n" || magic.starts_with("\x7f" "ELF") || magic.starts_with("\xcf\xfa\xed\xfe");
+}
+
+class CachedStep {
+ public:
+  CachedStep(const fs::path& work, const std::string& name, const std::vector<std::string>& compile,
+             const std::vector<std::string>& command, std::vector<std::string> inputs, std::vector<std::string> outputs = {})
+      : files_(std::move(inputs)), outputs_(std::move(outputs)), stored_(work / "cache" / (name + ".key")) {
+    std::error_code ec;
+    fs::create_directories(stored_.parent_path(), ec);
+    files_.push_back((work / "cache" / (name + ".compiler")).string());
+    if (run({compile[0], "-v"}, std::nullopt, {}, files_.back()) != 0) return;
+    clock_gettime(CLOCK_REALTIME, &started_);
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    const std::string deps = (work / "cache" / (name + ".d")).string();
+    fs::remove(deps, ec);
+    auto scan = compile;
+    scan.insert(scan.end(), {"-w", "-M", "-MF", deps});
+    if (run(scan, std::nullopt, {}, "/dev/null") != 0) return;
+    const auto found = parse_depfile(read_text(deps));
+    if (found.empty()) return;
+    files_.insert(files_.end(), found.begin(), found.end());
+    std::uint64_t hash = 14695981039346656037U;
+    for (const auto& part : command) add(hash, part);
+    for (const auto& file : files_) {
+      if (!fs::is_regular_file(file, ec)) return;
+      const std::string text = read_text(file);
+      if (text.contains(".incbin") && !file.starts_with("/usr/")) return;
+      add(hash, file);
+      add(hash, text);
+    }
+    key_ = std::to_string(hash);
+  }
+
+  [[nodiscard]] bool fresh() const {
+    const auto outputs = output_hash();
+    return !key_.empty() && outputs && read_text(stored_) == key_ + *outputs;
+  }
+
+  int finish(int rc) const {
+    std::error_code ec;
+    fs::remove(stored_, ec);
+    const auto outputs = output_hash();
+    if (rc != 0 || key_.empty() || !outputs) return rc;
+    if (std::ranges::any_of(files_, [&](const std::string& file) { return changed_after(file, started_); })) return rc;
+    std::ofstream(stored_, std::ios::binary) << key_ + *outputs;
+    return rc;
+  }
+
+ private:
+  static void add(std::uint64_t& hash, const std::string& text) {
+    for (const char c : text) hash = (hash ^ static_cast<unsigned char>(c)) * 1099511628211U;
+    hash = (hash ^ text.size()) * 1099511628211U;
+  }
+
+  [[nodiscard]] std::optional<std::string> output_hash() const {
+    std::uint64_t hash = 14695981039346656037U;
+    for (const auto& file : outputs_) {
+      std::error_code ec;
+      if (!fs::is_regular_file(file, ec)) return std::nullopt;
+      add(hash, read_text(file));
+    }
+    return " " + std::to_string(hash);
+  }
+
+  std::vector<std::string> files_;
+  std::vector<std::string> outputs_;
+  fs::path stored_;
+  std::string key_;
+  timespec started_{};
+};
+
+bool gate(int n, const char* what, int rc, const char* note = "") {
+  std::printf("styx gate %d/4 %s: %s%s\n", n, what, rc == 0 ? "ok" : "FAILED", note);
   std::fflush(stdout);
   return rc == 0;
 }
@@ -322,17 +437,6 @@ std::string toml_string(const std::string& text) {
     out.push_back(c);
   }
   return out + "\"";
-}
-
-std::vector<std::string> split_list(std::string_view list) {
-  std::vector<std::string> out;
-  std::size_t start = 0;
-  while (start <= list.size()) {
-    const std::size_t end = std::min(list.find(':', start), list.size());
-    if (end > start) out.emplace_back(list.substr(start, end - start));
-    start = end + 1;
-  }
-  return out;
 }
 
 int build_external(const Options& o, const fs::path& spec_root, const std::string& snake, const fs::path& lake_dir,
@@ -393,8 +497,7 @@ int build_external(const Options& o, const fs::path& spec_root, const std::strin
   }
   std::vector<std::string> inputs{std::string(STYX_SOURCE_DIR) + "/ffi/styx_ffi_bridge.c",
                                   std::string(STYX_SOURCE_DIR) + "/ffi/styx_oracle.c",
-                                  std::string(STYX_SOURCE_DIR) + "/ffi/styx_oracle.map"};
-  for (const auto& c : split_list(STYX_IR_SOURCES)) inputs.push_back(c);
+                                  std::string(STYX_SOURCE_DIR) + "/ffi/styx_oracle.map", STYX_IR_LIB};
   for (const auto& c : ir_files) inputs.push_back(c);
   const auto built = fs::last_write_time(oracle, ec);
   if (!ec && built > newest(inputs)) return 0;
@@ -408,6 +511,7 @@ int build_external(const Options& o, const fs::path& spec_root, const std::strin
   for (const auto& c : inputs) {
     if (c.ends_with(".c")) cc.push_back(c);
   }
+  cc.emplace_back(STYX_IR_LIB);
 #if defined(__APPLE__)
   cc.insert(cc.end(), {"-o", oracle.string(), "-L" + std::string(STYX_LEAN_LIBDIR), "-lleanshared",
                        "-Wl,-rpath," + std::string(STYX_LEAN_LIBDIR),
@@ -424,7 +528,7 @@ int build_external(const Options& o, const fs::path& spec_root, const std::strin
 
 std::vector<std::string> common_flags(const Options& o, const fs::path& gen, const fs::path& impl_dir,
                                       const std::vector<std::string>& includes) {
-  std::vector<std::string> flags{"-std=c++23", "-stdlib=libc++", "-Wall", "-Wextra", "-Werror",
+  std::vector<std::string> flags{"-std=c++23", "-stdlib=" + o.stdlib, "-Wall", "-Wextra", "-Werror",
                                  "-I" + gen.string(), "-I" + impl_dir.string(),
                                  std::string("-I") + STYX_SOURCE_DIR + "/cpp",
                                  std::string("-I") + STYX_SOURCE_DIR + "/ffi"};
@@ -434,6 +538,29 @@ std::vector<std::string> common_flags(const Options& o, const fs::path& gen, con
     flags.push_back(fs::absolute(dir).string());
   }
   return flags;
+}
+
+std::optional<std::vector<std::string>> compile_sources(const Options& o, const std::vector<std::string>& sources,
+                                                        const std::vector<std::string>& includes,
+                                                        const std::vector<std::string>& sanitizers, const fs::path& out) {
+  std::vector<std::string> objects;
+  fs::create_directories(out);
+  for (const auto& source : sources) {
+    const bool is_c = source.ends_with(".c");
+    const fs::path object = out / (std::to_string(objects.size()) + ".o");
+    std::vector<std::string> cc{is_c ? STYX_CC : STYX_CXX, "-c", fs::absolute(source).string(), "-o", object.string(), "-w"};
+    if (!is_c) cc.insert(cc.end(), {"-std=c++23", "-stdlib=" + o.stdlib});
+    for (const auto& d : o.defines) cc.push_back("-D" + d);
+    for (const auto& dir : includes) cc.push_back("-I" + fs::absolute(dir).string());
+    cc.insert(cc.end(), sanitizers.begin(), sanitizers.end());
+    const CachedStep step(out, std::to_string(objects.size()), cc, cc, {fs::canonical(cc[0]).string()}, {object.string()});
+    if (!step.fresh() && step.finish(run(cc)) != 0) {
+      std::fprintf(stderr, "styx: cannot compile source %s\n", source.c_str());
+      return std::nullopt;
+    }
+    objects.push_back(object.string());
+  }
+  return objects;
 }
 
 std::optional<fs::path> first_crash(const fs::path& dir) {
@@ -487,6 +614,15 @@ std::vector<std::string> known_env(const std::vector<std::string>& known, const 
   return {"STYX_KNOWN=" + joined};
 }
 
+std::vector<std::string> triage_env(const Options& o) {
+  auto env = known_env(o.known, {});
+  if (o.known_classes.empty()) return env;
+  std::string joined = "STYX_KNOWN_CLASSES=";
+  for (const auto& cls : o.known_classes) joined += cls + "\n";
+  env.push_back(joined);
+  return env;
+}
+
 std::string driver_source(const std::string& impl, const std::string& snake, const std::string& type,
                            const std::string& max_ops) {
   return "#include \"" + impl + "\"\n#include \"" + snake + "_harness.hpp\"\n#include \"styx_check.hpp\"\n\n" +
@@ -520,7 +656,7 @@ int run_concurrent(const Options& o, const fs::path& impl, const std::string& sn
 
   std::vector<std::string> base_san{"-O1", "-g", "-fno-omit-frame-pointer", "-fno-sanitize-recover=all", "-pthread",
                                     "-DSTYX_SANITIZED",
-                                    "-D_LIBCPP_HARDENING_MODE=_LIBCPP_HARDENING_MODE_EXTENSIVE"};
+                                    "-D_LIBCPP_HARDENING_MODE=_LIBCPP_HARDENING_MODE_EXTENSIVE", "-D_GLIBCXX_ASSERTIONS"};
   std::vector<std::string> link{
       "-L" + oracle_dir.string(), "-lstyx_oracle_" + snake,
 #if defined(__APPLE__)
@@ -531,6 +667,15 @@ int run_concurrent(const Options& o, const fs::path& impl, const std::string& sn
   };
   for (const auto& l : o.links) link.push_back(fs::exists(l) ? fs::absolute(l).string() : l);
 
+  const auto add_sources = [&](std::vector<std::string>& build, const std::string& sanitize, const char* sub) {
+    std::vector<std::string> san = base_san;
+    san.push_back(sanitize);
+    const auto objects = compile_sources(o, o.sources, o.includes, san, work / sub);
+    if (!objects) return gate(4, "concurrent check", 1);
+    build.insert(build.begin() + 2, objects->begin(), objects->end());
+    return true;
+  };
+
   const fs::path tsan_tu = work / "driver_tsan.cpp";
   write_text_if_changed(tsan_tu, tsan_driver_source(impl.string(), snake, o.type));
   const fs::path driver_tsan = work / "driver_tsan";
@@ -538,6 +683,7 @@ int run_concurrent(const Options& o, const fs::path& impl, const std::string& sn
   build_tsan.insert(build_tsan.end(), flags.begin(), flags.end());
   build_tsan.insert(build_tsan.end(), base_san.begin(), base_san.end());
   build_tsan.insert(build_tsan.end(), link.begin(), link.end());
+  if (!add_sources(build_tsan, "-fsanitize=thread", "src_tsan")) return kGateFailed;
   if (run(build_tsan) != 0) {
     gate(4, "concurrent check", 1);
     return kGateFailed;
@@ -552,6 +698,7 @@ int run_concurrent(const Options& o, const fs::path& impl, const std::string& sn
   build_asan.insert(build_asan.end(), base_san.begin(), base_san.end());
   if (o.forbid_allocs) build_asan.emplace_back("-DSTYX_FORBID_ALLOCS");
   build_asan.insert(build_asan.end(), link.begin(), link.end());
+  if (!add_sources(build_asan, "-fsanitize=address,undefined", "src")) return kGateFailed;
   if (run(build_asan) != 0) {
     gate(4, "concurrent check", 1);
     return kGateFailed;
@@ -641,9 +788,13 @@ int run_diff(const Options& o, const fs::path& gen, const std::string& snake, co
     return kUsage;
   }
   const std::string type_b = o.type_b.empty() ? o.type : o.type_b;
+  const std::string cxx = fs::exists(STYX_CXX) ? fs::canonical(STYX_CXX).string() : std::string(STYX_CXX);
+  const std::string name_a = "A (" + impl_a.filename().string() + ")";
+  const std::string name_b = "B (" + impl_b.filename().string() + ")";
 
   const auto build_one = [&](const fs::path& impl, const std::string& type, const std::vector<std::string>& includes,
-                             const std::vector<std::string>& links, const std::string& suffix) -> std::optional<fs::path> {
+                             const std::vector<std::string>& links, const std::vector<std::string>& sources,
+                             const std::string& suffix) -> std::optional<fs::path> {
     const auto flags = common_flags(o, gen, impl.parent_path(), includes);
     const fs::path contract_tu = work / ("contract_" + suffix + ".cpp");
     write_text_if_changed(contract_tu, "#include \"" + impl.string() + "\"\n#include \"" + snake +
@@ -651,14 +802,15 @@ int run_diff(const Options& o, const fs::path& gen, const std::string& snake, co
                                            type + ">);\n");
     std::vector<std::string> compile{STYX_CXX, "-fsyntax-only", contract_tu.string()};
     compile.insert(compile.end(), flags.begin(), flags.end());
-    if (run(compile) != 0) {
+    const CachedStep contract(work, "contract_" + suffix, compile, compile, {cxx});
+    if (!contract.fresh() && contract.finish(run(compile)) != 0) {
       std::fprintf(stderr, "styx: implementation %s does not satisfy the contract\n", impl.filename().c_str());
       return std::nullopt;
     }
     const fs::path driver_tu = work / ("driver_" + suffix + ".cpp");
     write_text_if_changed(driver_tu, driver_source(impl.string(), snake, type, o.max_ops));
     std::vector<std::string> san{"-O1", "-g", "-fno-omit-frame-pointer", "-fno-sanitize-recover=all", "-DSTYX_SANITIZED",
-                                 "-D_LIBCPP_HARDENING_MODE=_LIBCPP_HARDENING_MODE_EXTENSIVE"};
+                                 "-D_LIBCPP_HARDENING_MODE=_LIBCPP_HARDENING_MODE_EXTENSIVE", "-D_GLIBCXX_ASSERTIONS"};
     if (o.forbid_allocs) san.emplace_back("-DSTYX_FORBID_ALLOCS");
     std::vector<std::string> link{
         "-L" + oracle_dir.string(), "-lstyx_oracle_" + snake,
@@ -670,17 +822,28 @@ int run_diff(const Options& o, const fs::path& gen, const std::string& snake, co
     };
     for (const auto& l : links) link.push_back(fs::exists(l) ? fs::absolute(l).string() : l);
     fs::path driver = work / ("driver_" + suffix);
-    std::vector<std::string> build{STYX_CXX, driver_tu.string(), "-o", driver.string(), "-fsanitize=address,undefined", "-DSTYX_COMPARE_IMPLS"};
+    san.emplace_back("-fsanitize=address,undefined");
+    const fs::path object = work / ("driver_" + suffix + ".o");
+    std::vector<std::string> cc{STYX_CXX, "-c", driver_tu.string(), "-o", object.string(), "-DSTYX_COMPARE_IMPLS"};
+    cc.insert(cc.end(), flags.begin(), flags.end());
+    cc.insert(cc.end(), san.begin(), san.end());
+    const CachedStep step(work, "driver_" + suffix, cc, cc, {cxx}, {object.string()});
+    if (!step.fresh() && step.finish(run(cc)) != 0) return std::nullopt;
+    std::vector<std::string> build{STYX_CXX, object.string(), "-o", driver.string(), "-Qunused-arguments"};
     build.insert(build.end(), flags.begin(), flags.end());
     build.insert(build.end(), san.begin(), san.end());
     build.insert(build.end(), link.begin(), link.end());
+    const auto objects = compile_sources(o, sources, includes, san, work / ("src_" + suffix));
+    if (!objects) return std::nullopt;
+    build.insert(build.begin() + 2, objects->begin(), objects->end());
     if (run(build) != 0) return std::nullopt;
     return driver;
   };
 
-  const auto da = build_one(impl_a, o.type, o.includes, o.links, "a");
+  const auto da = build_one(impl_a, o.type, o.includes, o.links, o.sources, "a");
   const auto db = build_one(impl_b, type_b, o.includes_b.empty() ? o.includes : o.includes_b,
-                            o.links_b.empty() ? o.links : o.links_b, "b");
+                            o.links_b.empty() ? o.links : o.links_b,
+                            o.sources_b.empty() ? o.sources : o.sources_b, "b");
   if (!da || !db) {
     gate(4, "cross-impl differential", 1);
     return kGateFailed;
@@ -728,7 +891,7 @@ int run_diff(const Options& o, const fs::path& gen, const std::string& snake, co
     const bool short_b = i >= rb.size();
     if (short_a || short_b) {
       std::printf("styx: the recording of %s stopped at trace %llu, so later traces were not compared\n",
-                  short_a && short_b ? "both implementations" : short_a ? impl_a.filename().c_str() : impl_b.filename().c_str(),
+                  short_a && short_b ? "both implementations" : short_a ? name_a.c_str() : name_b.c_str(),
                   static_cast<unsigned long long>(i));
       stopped = i;
       stopped_both = short_a && short_b;
@@ -763,15 +926,22 @@ int run_diff(const Options& o, const fs::path& gen, const std::string& snake, co
                 static_cast<unsigned long long>(excused));
   }
   if (shared > 0) {
-    const fs::path trace = work / "shared.trace";
+    fs::path trace = work / "shared.trace";
     static_cast<void>(
         run({da->string(), "--max-ops", o.max_ops, "--diff-dump", o.seed, std::to_string(first_shared), trace.string()}));
     const fs::path transcript = work / "shared.impl";
+    const fs::path smaller = trace.string() + ".min";
     std::error_code sec;
     fs::remove(transcript, sec);
+    fs::remove(smaller, sec);
+    static_cast<void>(run({da->string(), "--shrink", trace.string()}));
+    if (fs::exists(smaller) && run({da->string(), "--replay-trace", smaller.string()}) == shared_verdict &&
+        run({db->string(), "--replay-trace", smaller.string()}) == shared_verdict) {
+      trace = smaller;
+    }
     static_cast<void>(run({da->string(), "--replay-trace", trace.string(), "--impl-transcript", transcript.string()}));
     std::printf("styx: %llu traces where %s and %s agree with each other but both fail the check (exit %d)%s\n",
-                static_cast<unsigned long long>(shared), impl_a.filename().c_str(), impl_b.filename().c_str(),
+                static_cast<unsigned long long>(shared), name_a.c_str(), name_b.c_str(),
                 shared_verdict, shared_verdict == 1 || shared_verdict == 2 ? "; check the spec first" : "");
     std::fflush(stdout);
     static_cast<void>(run({STYX_LAKE, "exe", "styx-codegen", "--explain", o.spec, trace.string(), transcript.string()},
@@ -805,7 +975,7 @@ int run_diff(const Options& o, const fs::path& gen, const std::string& snake, co
     if (stop_failed) return kGateFailed;
     std::printf(excused > 0 ? "styx: %llu traces, no divergence between %s and %s that the spec rejects\n"
                             : "styx: %llu traces, %s and %s agree\n",
-                static_cast<unsigned long long>(runs), impl_a.filename().c_str(), impl_b.filename().c_str());
+                static_cast<unsigned long long>(runs), name_a.c_str(), name_b.c_str());
     return 0;
   }
   gate(4, "cross-impl differential", 1);
@@ -820,24 +990,24 @@ int run_diff(const Options& o, const fs::path& gen, const std::string& snake, co
     fs::remove(raw, sec);
     const int va = run({da->string(), "--replay-trace", trace.string()});
     const int vb = run({db->string(), "--replay-trace", trace.string()});
-    std::printf("styx: %s and %s diverge on trace %llu (A %s the spec, B %s the spec)\n", impl_a.filename().c_str(),
-                impl_b.filename().c_str(), static_cast<unsigned long long>(index), va == 0 ? "matches" : "breaks",
+    std::printf("styx: %s and %s diverge on trace %llu (A %s the spec, B %s the spec)\n", name_a.c_str(),
+                name_b.c_str(), static_cast<unsigned long long>(index), va == 0 ? "matches" : "breaks",
                 vb == 0 ? "matches" : "breaks");
     std::fflush(stdout);
-    const auto explain = [&](const fs::path& driver, const fs::path& impl) {
-      const fs::path transcript = work / (impl.filename().string() + ".impl");
+    const auto explain = [&](const fs::path& driver, const std::string& name, const char* side) {
+      const fs::path transcript = work / (std::string(side) + ".impl");
       std::error_code ec;
       fs::remove(transcript, ec);
       static_cast<void>(
           run({driver.string(), "--replay-trace", trace.string(), "--impl-transcript", transcript.string()}));
-      std::printf("styx: spec vs %s\n", impl.filename().c_str());
+      std::printf("styx: spec vs %s\n", name.c_str());
       std::fflush(stdout);
       static_cast<void>(run({STYX_LAKE, "exe", "styx-codegen", "--explain", o.spec, trace.string(), transcript.string()},
                             lake_dir.string()));
       std::fflush(stdout);
     };
-    explain(*da, impl_a);
-    explain(*db, impl_b);
+    explain(*da, name_a, "a");
+    explain(*db, name_b, "b");
   };
   if (o.keep_going <= 1) {
     const fs::path trace = work / "diff.trace";
@@ -1084,9 +1254,8 @@ int run_collect(const Options& o, const fs::path& driver, const fs::path& lake_d
     fs::remove(art, ec);
     fs::remove(art_min, ec);
     const int rc = run({driver.string(), "--seed", std::to_string(base + attempt * 1000003U), "--runs", o.runs, "--max-ops",
-                        o.max_ops, "--artifact", art.string(), "--undocumented",
-                        (work / "undocumented").string(), "--collect", dir.string(), std::to_string(o.keep_going)},
-                       std::nullopt, known_env(o.known, {}));
+                        o.max_ops, "--artifact", art.string(), "--undocumented", (work / "undocumented").string(), "--collect", dir.string(), std::to_string(o.keep_going)},
+                       std::nullopt, triage_env(o));
     if (first == 0) first = rc;
     if (fs::exists(dir / "pending.trace")) {
       std::string cls = read_text(dir / "pending.class");
@@ -1172,7 +1341,13 @@ int check(const Options& o) {
   const auto flags = common_flags(o, gen, impl.parent_path(), o.includes);
   std::vector<std::string> compile{STYX_CXX, "-fsyntax-only", contract_tu.string()};
   compile.insert(compile.end(), flags.begin(), flags.end());
-  if (!gate(2, "contract compile", run(compile))) return kGateFailed;
+  const std::string cxx = fs::exists(STYX_CXX) ? fs::canonical(STYX_CXX).string() : std::string(STYX_CXX);
+  const char* const unchanged = " (unchanged since the last run)";
+  const CachedStep contract(work, "contract", compile, compile, {cxx});
+  const bool contract_fresh = contract.fresh();
+  if (!gate(2, "contract compile", contract_fresh ? 0 : contract.finish(run(compile)), contract_fresh ? unchanged : "")) {
+    return kGateFailed;
+  }
 
   std::string impl_regex;
   for (const char ch : impl.filename().string()) {
@@ -1183,9 +1358,15 @@ int check(const Options& o) {
     impl_regex.push_back(ch);
   }
   std::vector<std::string> tidy{STYX_CLANG_TIDY, "--quiet", std::string("--config-file=") + STYX_SOURCE_DIR + "/.clang-tidy",
-                                "--header-filter=" + impl_regex + "$", contract_tu.string(), "--"};
+                                "--header-filter=" + impl_regex + "$"};
+  if (o.adapter) tidy.emplace_back("--checks=-performance-*,-bugprone-unchecked-optional-access,-bugprone-suspicious-include");
+  tidy.insert(tidy.end(), {contract_tu.string(), "--"});
   tidy.insert(tidy.end(), flags.begin(), flags.end());
-  if (!gate(3, "safe-subset lint", run(tidy))) return kGateFailed;
+  auto lint_scan = compile;
+  lint_scan.emplace_back("-D__clang_analyzer__");
+  const CachedStep lint(work, "lint", lint_scan, tidy, {STYX_CLANG_TIDY, std::string(STYX_SOURCE_DIR) + "/.clang-tidy"});
+  const bool lint_fresh = lint.fresh();
+  if (!gate(3, "safe-subset lint", lint_fresh ? 0 : lint.finish(run(tidy)), lint_fresh ? unchanged : "")) return kGateFailed;
 
   if (o.threads > 1) return run_concurrent(o, impl, snake, flags, oracle_dir, lake_dir, work);
 
@@ -1203,7 +1384,7 @@ int check(const Options& o) {
           "extern \"C\" const char* __asan_default_options() { return \"detect_leaks=0:alloc_dealloc_mismatch=0:abort_on_error=0:exitcode=77\"; }\n" +
           "extern \"C\" const char* __ubsan_default_options() { return \"halt_on_error=1:abort_on_error=0:exitcode=78:print_stacktrace=1\"; }\n");
   std::vector<std::string> san{"-O1", "-g", "-fno-omit-frame-pointer", "-fno-sanitize-recover=all", "-DSTYX_SANITIZED",
-                               "-D_LIBCPP_HARDENING_MODE=_LIBCPP_HARDENING_MODE_EXTENSIVE"};
+                               "-D_LIBCPP_HARDENING_MODE=_LIBCPP_HARDENING_MODE_EXTENSIVE", "-D_GLIBCXX_ASSERTIONS"};
   if (o.forbid_allocs) san.emplace_back("-DSTYX_FORBID_ALLOCS");
   std::vector<std::string> link{
       "-L" + oracle_dir.string(), "-lstyx_oracle_" + snake,
@@ -1220,6 +1401,16 @@ int check(const Options& o) {
   const bool wants_fuzzer = o.backend == "libfuzzer" ||
                             (o.backend == "hybrid" && fs::exists(STYX_FUZZER_RT) && o.fuzz_runs != "0");
   BackgroundJob fuzzer_build;
+  std::optional<CachedStep> fuzzer_step;
+  bool fuzzer_fresh = false;
+  const auto linked = [&](const std::vector<std::string>& objects) {
+    std::vector<std::string> inputs{cxx};
+    inputs.insert(inputs.end(), objects.begin(), objects.end());
+    for (const auto& l : o.links) {
+      inputs.push_back(has_own_content(l) ? fs::absolute(l).string() : std::string());
+    }
+    return inputs;
+  };
   if (wants_fuzzer) {
 #if defined(__APPLE__)
     std::vector<std::string> fbuild{STYX_CXX, driver_tu.string(), "-o", fuzzer.string(),
@@ -1235,11 +1426,24 @@ int check(const Options& o) {
     fbuild.insert(fbuild.end(), link.begin(), link.end());
     fbuild.insert(fbuild.end(), {"-Wl,--whole-archive", STYX_FUZZER_RT, "-Wl,--no-whole-archive", STYX_LIBSTDCXX});
 #endif
-    fuzzer_build.start(fbuild, fuzzer_log.string());
+    std::vector<std::string> fsan = san;
+    fsan.emplace_back("-fsanitize=fuzzer-no-link,address,undefined");
+    const auto objects = compile_sources(o, o.sources, o.includes, fsan, work / "src_fuzz");
+    if (!objects) {
+      gate(4, "differential fuzz", 1);
+      return kGateFailed;
+    }
+    fbuild.insert(fbuild.begin() + 2, objects->begin(), objects->end());
+    auto inputs = linked(*objects);
+    inputs.emplace_back(STYX_FUZZER_RT);
+    fuzzer_step.emplace(work, "fuzzer", fbuild, fbuild, inputs, std::vector<std::string>{fuzzer.string()});
+    fuzzer_fresh = fuzzer_step->fresh();
+    if (!fuzzer_fresh) fuzzer_build.start(fbuild, fuzzer_log.string());
   }
   const auto finish_fuzzer_build = [&]() -> int {
+    if (fuzzer_fresh) return 0;
     if (!fuzzer_build.started()) return wants_fuzzer ? 127 : 0;
-    const int frc = fuzzer_build.wait();
+    const int frc = fuzzer_step->finish(fuzzer_build.wait());
     if (frc != 0) std::fputs(read_text(fuzzer_log).c_str(), stderr);
     return frc;
   };
@@ -1247,7 +1451,13 @@ int check(const Options& o) {
   build.insert(build.end(), flags.begin(), flags.end());
   build.insert(build.end(), san.begin(), san.end());
   build.insert(build.end(), link.begin(), link.end());
-  if (run(build) != 0) {
+  san.emplace_back("-fsanitize=address,undefined");
+  const auto objects = compile_sources(o, o.sources, o.includes, san, work / "src");
+  if (objects) build.insert(build.begin() + 2, objects->begin(), objects->end());
+  const CachedStep driver_step(work, "driver", build, build, linked(objects.value_or(std::vector<std::string>{})), {driver.string()});
+  const bool driver_fresh = objects && driver_step.fresh();
+  if (driver_fresh) std::printf("styx: reusing the driver built by the last run\n");
+  if (!objects || (!driver_fresh && driver_step.finish(run(build)) != 0)) {
     static_cast<void>(fuzzer_build.wait());
     gate(4, "differential fuzz", 1);
     return kGateFailed;
@@ -1282,21 +1492,21 @@ int check(const Options& o) {
     if (rc != 0 && wants_fuzzer) std::printf("styx: the libFuzzer pass did not run, because the PRNG pass found failures\n");
     report_undocumented(o, lake_dir, gaps);
     if (rc != 0) return rc;
-    if (o.backend == "hybrid" && !o.known.empty()) {
-      std::printf("styx: --known applies to the PRNG backend; skipping the libFuzzer pass\n");
+    if (o.backend == "hybrid" && !(o.known.empty() && o.known_classes.empty())) {
+      std::printf("styx: --known and --known-class apply to the PRNG backend; skipping the libFuzzer pass\n");
     } else if (o.backend == "hybrid" && fs::exists(STYX_FUZZER_RT) && o.fuzz_runs != "0") {
       rc = run_libfuzzer_pass(o.fuzz_runs);
     }
   } else if (o.backend == "prng" || o.backend == "hybrid") {
     rc = run({driver.string(), "--seed", o.seed, "--runs", o.runs, "--max-ops", o.max_ops, "--artifact", artifact.string(),
               "--undocumented", gaps.string()},
-             std::nullopt, known_env(o.known, {}));
+             std::nullopt, triage_env(o));
     report_undocumented(o, lake_dir, gaps);
     if ((rc == 77 || rc == 78 || rc == 79 || rc == 80) && fs::exists(artifact)) {
       static_cast<void>(run({driver.string(), "--shrink", artifact.string()}));
     }
-    if (rc == 0 && o.backend == "hybrid" && !o.known.empty()) {
-      std::printf("styx: --known applies to the PRNG backend; skipping the libFuzzer pass\n");
+    if (rc == 0 && o.backend == "hybrid" && !(o.known.empty() && o.known_classes.empty())) {
+      std::printf("styx: --known and --known-class apply to the PRNG backend; skipping the libFuzzer pass\n");
     } else if (rc == 0 && o.backend == "hybrid" && fs::exists(STYX_FUZZER_RT) && o.fuzz_runs != "0") {
       rc = run_libfuzzer_pass(o.fuzz_runs);
     }
@@ -1359,8 +1569,9 @@ int usage() {
                "                  [--sched portfolio|pct|contention] [--pct-depth N]\n"
                "                  [--runs N] [--fuzz-runs N] [--seed N] [--max-ops N] [--keep-going N] [--forbid-allocs]\n"
                "                  [--work DIR] [--spec-root DIR] [-D NAME[=VALUE]]... [-I DIR]...\n"
-               "                  [--link FILE|FLAG]...\n"
-               "                  [--known DIR]... [--impl-b HDR [--type-b T] [--include-b DIR]... [--link-b FILE|FLAG]...\n"
+               "                  [--link FILE|FLAG]... [--source FILE]... [--stdlib libc++|libstdc++] [--adapter]\n"
+               "                  [--known DIR]... [--known-class TEXT]... [--impl-b HDR [--type-b T] [--include-b DIR]... [--link-b FILE|FLAG]...\n"
+               "                  [--source-b FILE]...\n"
                "                  [--spec-breaks]]\n");
   return kUsage;
 }
@@ -1381,6 +1592,10 @@ int main(int argc, char** argv) try {
     const std::string_view a = args[i];
     if (a == "--forbid-allocs") {
       o.forbid_allocs = true;
+      continue;
+    }
+    if (a == "--adapter") {
+      o.adapter = true;
       continue;
     }
     if (a == "--spec-breaks") {
@@ -1438,6 +1653,12 @@ int main(int argc, char** argv) try {
       o.includes.push_back(v);
     } else if (a == "--link") {
       o.links.push_back(v);
+    } else if (a == "--source") {
+      o.sources.push_back(v);
+    } else if (a == "--source-b") {
+      o.sources_b.push_back(v);
+    } else if (a == "--stdlib" && (v == "libc++" || v == "libstdc++")) {
+      o.stdlib = v;
     } else if (a == "--impl-b") {
       o.impl_b = v;
     } else if (a == "--type-b") {
@@ -1446,6 +1667,8 @@ int main(int argc, char** argv) try {
       o.includes_b.push_back(v);
     } else if (a == "--link-b") {
       o.links_b.push_back(v);
+    } else if (a == "--known-class") {
+      o.known_classes.emplace_back(v);
     } else if (a == "--known") {
       o.known.push_back(fs::absolute(v).string());
     } else {
@@ -1453,9 +1676,27 @@ int main(int argc, char** argv) try {
     }
   }
   if (o.impl.empty() || o.type.empty() || !valid_spec_name(o.spec)) return usage();
+  if (!o.known_classes.empty() && (o.backend == "libfuzzer" || o.threads > 1 || !o.impl_b.empty())) {
+    std::fprintf(stderr, "styx: --known-class needs the prng or hybrid backend, one thread, and one implementation\n");
+    return kUsage;
+  }
   if (!o.known.empty() && o.backend == "libfuzzer") {
     std::fprintf(stderr, "styx: --known needs the prng or hybrid backend\n");
     return kUsage;
+  }
+  for (const auto* dirs : {&o.includes, &o.includes_b}) {
+    for (const auto& d : *dirs) {
+      if (fs::is_directory(d)) continue;
+      std::fprintf(stderr, "styx: include directory %s not found\n", fs::absolute(d).c_str());
+      return kUsage;
+    }
+  }
+  for (const auto* files : {&o.sources, &o.sources_b}) {
+    for (const auto& f : *files) {
+      if (fs::is_regular_file(f)) continue;
+      std::fprintf(stderr, "styx: source file %s not found\n", fs::absolute(f).c_str());
+      return kUsage;
+    }
   }
   for (const auto& d : o.known) {
     if (!fs::is_directory(d)) {

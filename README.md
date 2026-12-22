@@ -102,14 +102,16 @@ docker run --rm styx:cli check Tally.spec \
 
 To check your own code, mount it with `-v "$PWD:/work:ro"` and pass `--spec-root /work/<dir>` and `--impl /work/<header>`. Keep `--work` on a writable path such as `/tmp/styx`.
 
-Check an in-tree specification, a concurrent queue, an out-of-tree specification, or a wrapper linked against prebuilt C code:
+Check an in-tree specification, a concurrent queue, an out-of-tree specification, or a wrapper around C code:
 
 ```sh
 ./build/styx check Styx.Allocator.spec --impl cpp/allocator.hpp --type styx::allocator::Allocator --forbid-allocs
 ./build/styx check Styx.Upstream.SpscQueue.spec --impl cpp/upstream/spsc_queue_adapter.hpp --type styx::upstream::spsc_queue::Adapter -I build/upstream/include --threads 2
 ./build/styx check Tally.spec --spec-root examples/tally --impl examples/tally/tally.hpp --type example::Tally
-./build/styx check Tally.spec --spec-root examples/tally --impl examples/tally/tally_linked.hpp --type example::LinkedTally --link ./build/libstyx_tally_c.a
+./build/styx check Tally.spec --spec-root examples/tally --impl examples/tally/tally_linked.hpp --type example::LinkedTally --source examples/tally/tally_c.c
 ```
+
+Add `--adapter` when the header only connects existing code to a spec: it relaxes the style part of the lint. Use `--stdlib libstdc++` for code that needs the GNU C++ library.
 
 ## Repository layout
 
