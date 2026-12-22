@@ -11,6 +11,13 @@
 
 namespace styx_test {
 
+#ifdef CSV_STARTUP_MUTANT
+inline const bool kStarted = [] {
+  std::abort();
+  return true;
+}();
+#endif
+
 [[nodiscard]] inline std::uint32_t sum_line(const std::vector<std::uint8_t>& line) {
   std::uint32_t total = 0;
   std::uint32_t field = 0;

@@ -88,8 +88,14 @@ else()
   set(STYX_RPATH_BIN "$ORIGIN/../lib")
 endif()
 
+add_library(styx_ir STATIC ${STYX_IR_C})
+target_include_directories(styx_ir PRIVATE ${LEAN_PREFIX}/include)
+target_link_libraries(styx_ir PRIVATE styx_hardening_nosan)
+set_target_properties(styx_ir PROPERTIES C_VISIBILITY_PRESET hidden POSITION_INDEPENDENT_CODE ON)
+
 function(styx_lean_library name map)
-  add_library(${name} SHARED ffi/styx_ffi_bridge.c ${STYX_IR_C} ${ARGN})
+  add_library(${name} SHARED ffi/styx_ffi_bridge.c ${ARGN})
+  target_link_libraries(${name} PRIVATE styx_ir)
   target_include_directories(${name} PUBLIC ffi PRIVATE ${LEAN_PREFIX}/include)
   target_link_libraries(${name} PRIVATE styx_hardening_nosan ${LEAN_SHARED})
   set_target_properties(${name} PROPERTIES
@@ -182,7 +188,6 @@ else()
   set(STYX_SHLIB_EXT ".so")
 endif()
 
-string(REPLACE ";" ":" STYX_IR_SOURCES "${STYX_IR_C}")
 add_executable(styx cpp/styx_cli.cpp)
 target_compile_options(styx PRIVATE -Wconversion -Wsign-conversion)
 target_link_libraries(styx PRIVATE styx_hardening)
@@ -193,7 +198,7 @@ target_compile_definitions(styx PRIVATE
   STYX_CXX="${CMAKE_CXX_COMPILER}"
   STYX_CC="${CMAKE_C_COMPILER}"
   STYX_LEAN_INCLUDE="${LEAN_PREFIX}/include"
-  STYX_IR_SOURCES="${STYX_IR_SOURCES}"
+  STYX_IR_LIB="$<TARGET_FILE:styx_ir>"
   STYX_CLANG_TIDY="${STYX_CLANG_TIDY}"
   STYX_LEAN_LIBDIR="${LEAN_LIBDIR}"
   STYX_FUZZER_RT="${STYX_FUZZER_RT}"
@@ -303,12 +308,6 @@ add_test(NAME m3_known_skips_failures_whose_shrink_crashes COMMAND styx check Cs
          --known ${CMAKE_BINARY_DIR}/m3/keep_going/distinct --work ${CMAKE_BINARY_DIR}/m3/known_crash)
 set_tests_properties(m3_known_skips_failures_whose_shrink_crashes PROPERTIES
   PASS_REGULAR_EXPRESSION "most frequent first\n  group 1  [0-9]+x  exit 79" FIXTURES_REQUIRED spec_known)
-add_test(NAME m3_known_keeps_failure_whose_shrink_is_killed COMMAND styx check Csv.spec
-         --spec-root ${PROJECT_SOURCE_DIR}/cpp/testdata/spec_input --impl ${PROJECT_SOURCE_DIR}/cpp/testdata/spec_input/csv.hpp
-         --type styx_test::Csv -D CSV_DROP_LAST_MUTANT -D CSV_KILL_ON_SHRINK_MUTANT --backend prng --runs 2000 --keep-going 3
-         --known ${CMAKE_BINARY_DIR}/m3/keep_going/distinct --work ${CMAKE_BINARY_DIR}/m3/known_kill)
-set_tests_properties(m3_known_keeps_failure_whose_shrink_is_killed PROPERTIES
-  PASS_REGULAR_EXPRESSION "exit 137: stopped while shrinking a known failure\n.*styx: search incomplete" FIXTURES_REQUIRED spec_known)
 add_test(NAME m3_weight_reaches_long_streak COMMAND styx check Rare.spec --spec-root ${PROJECT_SOURCE_DIR}/cpp/testdata/generation --impl ${PROJECT_SOURCE_DIR}/cpp/testdata/generation/rare.hpp --type styx_test::Rare --backend prng --runs 2000 -D RARE_STREAK_MUTANT
          --work ${CMAKE_BINARY_DIR}/m3/streak)
 set_tests_properties(m3_weight_reaches_long_streak PROPERTIES
@@ -335,7 +334,41 @@ add_test(NAME m3_unboxed_state COMMAND styx check Query.spec
          --spec-root ${PROJECT_SOURCE_DIR}/cpp/testdata/generation --impl ${PROJECT_SOURCE_DIR}/cpp/testdata/generation/query.hpp
          --type styx_test::Query --backend prng --runs 2000 --work ${CMAKE_BINARY_DIR}/m3/unboxed)
 set_tests_properties(m3_unboxed_state PROPERTIES
-  PASS_REGULAR_EXPRESSION "gate 4/4 differential fuzz: ok")
+  PASS_REGULAR_EXPRESSION "[1-9][0-9]* traces were refused at setup, so none of their actions ran\n.*gate 4/4 differential fuzz: ok")
+add_test(NAME m3_leaves_old_trace COMMAND styx check Csv.spec
+         --spec-root ${PROJECT_SOURCE_DIR}/cpp/testdata/spec_input --impl ${PROJECT_SOURCE_DIR}/cpp/testdata/spec_input/csv.hpp
+         --type styx_test::Csv --backend prng --runs 2000 -D CSV_SEVEN_MUTANT --work ${CMAKE_BINARY_DIR}/m3/reuse_old_trace)
+set_tests_properties(m3_leaves_old_trace PROPERTIES PASS_REGULAR_EXPRESSION "xs :=" FIXTURES_SETUP old_trace)
+add_test(NAME m3_known_class_skips_failures COMMAND styx check Csv.spec
+         --spec-root ${PROJECT_SOURCE_DIR}/cpp/testdata/spec_input --impl ${PROJECT_SOURCE_DIR}/cpp/testdata/spec_input/csv.hpp
+         --type styx_test::Csv --backend prng --runs 2000
+         -D CSV_SEVEN_MUTANT --known-class "Op: response" --work ${CMAKE_BINARY_DIR}/m3/known_class)
+set_tests_properties(m3_known_class_skips_failures PROPERTIES
+  PASS_REGULAR_EXPRESSION "[1-9][0-9]* traces skipped by --known-class: Op: response.*gate 4/4 differential fuzz: ok" FIXTURES_SETUP reuse_first)
+add_test(NAME m3_known_class_is_not_a_side_failure COMMAND styx check Limit.spec
+         --spec-root ${PROJECT_SOURCE_DIR}/cpp/testdata/spec_silent --impl ${PROJECT_SOURCE_DIR}/cpp/testdata/spec_silent/limit.hpp
+         --type styx_test::Limit --backend prng --runs 200 --keep-going 5 -D LIMIT_ZERO_MUTANT -D LIMIT_CORRECT
+         --known-class "seek: response (spec true, impl false)" --work ${CMAKE_BINARY_DIR}/m3/known_class_side)
+set_tests_properties(m3_known_class_is_not_a_side_failure PROPERTIES
+  PASS_REGULAR_EXPRESSION "traces skipped by --known-class" FAIL_REGULAR_EXPRESSION "seen only while shrinking")
+add_test(NAME m3_startup_crash_never_shows_old_trace COMMAND styx check Csv.spec
+         --spec-root ${PROJECT_SOURCE_DIR}/cpp/testdata/spec_input --impl ${PROJECT_SOURCE_DIR}/cpp/testdata/spec_input/csv.hpp
+         --type styx_test::Csv --backend prng --runs 2000 -D CSV_STARTUP_MUTANT --work ${CMAKE_BINARY_DIR}/m3/reuse_old_trace)
+set_tests_properties(m3_startup_crash_never_shows_old_trace PROPERTIES
+  PASS_REGULAR_EXPRESSION "gate 4/4 differential fuzz: FAILED" FAIL_REGULAR_EXPRESSION "xs :=" FIXTURES_REQUIRED old_trace)
+add_test(NAME m3_unchanged_check_reuses_build COMMAND styx check Csv.spec
+         --spec-root ${PROJECT_SOURCE_DIR}/cpp/testdata/spec_input --impl ${PROJECT_SOURCE_DIR}/cpp/testdata/spec_input/csv.hpp
+         --type styx_test::Csv --backend prng --runs 2000
+         -D CSV_SEVEN_MUTANT --work ${CMAKE_BINARY_DIR}/m3/known_class)
+set_tests_properties(m3_unchanged_check_reuses_build PROPERTIES
+  PASS_REGULAR_EXPRESSION "compile: ok \\(unchanged since the last run\\).*lint: ok \\(unchanged since the last run\\).*{ xs := \\[7\\] }"
+  FIXTURES_REQUIRED reuse_first FIXTURES_SETUP reuse_second)
+add_test(NAME m3_changed_check_rebuilds COMMAND styx check Csv.spec
+         --spec-root ${PROJECT_SOURCE_DIR}/cpp/testdata/spec_input --impl ${PROJECT_SOURCE_DIR}/cpp/testdata/spec_input/csv.hpp
+         --type styx_test::Csv --backend prng --runs 2000
+         --work ${CMAKE_BINARY_DIR}/m3/known_class)
+set_tests_properties(m3_changed_check_rebuilds PROPERTIES
+  PASS_REGULAR_EXPRESSION "compile: ok\n.*lint: ok\n.*gate 4/4 differential fuzz: ok" FIXTURES_REQUIRED "reuse_first;reuse_second")
 add_test(NAME m3_silent_spec_is_not_a_failure COMMAND styx check Gap.spec --spec-root ${PROJECT_SOURCE_DIR}/cpp/testdata/spec_silent --impl ${PROJECT_SOURCE_DIR}/cpp/testdata/spec_silent/gap.hpp --type styx_test::Gap --backend prng --runs 2000
          --work ${CMAKE_BINARY_DIR}/m3/gap)
 set_tests_properties(m3_silent_spec_is_not_a_failure PROPERTIES
@@ -384,11 +417,61 @@ add_test(NAME m3_silent_spec_still_catches_crash COMMAND styx check Gap.spec --s
          --work ${CMAKE_BINARY_DIR}/m3/gap_crash)
 set_tests_properties(m3_silent_spec_still_catches_crash PROPERTIES
   PASS_REGULAR_EXPRESSION "exit 79.*Op.divide 0 0   \\(the docs don.t say")
+add_test(NAME m3_edited_header_is_never_reused COMMAND ${CMAKE_COMMAND} -DSTYX=$<TARGET_FILE:styx> -DCXX=${CMAKE_CXX_COMPILER} -DAR=${CMAKE_AR}
+         -DDATA=${PROJECT_SOURCE_DIR}/cpp/testdata/reuse -DDIR=${CMAKE_BINARY_DIR}/m3/reuse
+         -P ${PROJECT_SOURCE_DIR}/cpp/testdata/reuse/reuse.cmake)
+add_test(NAME m3_adapter_lint_is_strict_by_default COMMAND styx check Csv.spec --spec-root ${PROJECT_SOURCE_DIR}/cpp/testdata/spec_input --impl ${PROJECT_SOURCE_DIR}/cpp/testdata/adapter/sloppy.hpp --type styx_test::Sloppy --backend prng --runs 500
+         --work ${CMAKE_BINARY_DIR}/m3/sloppy_strict)
+set_tests_properties(m3_adapter_lint_is_strict_by_default PROPERTIES
+  PASS_REGULAR_EXPRESSION "gate 3/4 safe-subset lint: FAILED")
+add_test(NAME m3_adapter_flag_relaxes_lint COMMAND styx check Csv.spec --spec-root ${PROJECT_SOURCE_DIR}/cpp/testdata/spec_input --impl ${PROJECT_SOURCE_DIR}/cpp/testdata/adapter/sloppy.hpp --type styx_test::Sloppy --backend prng --runs 500 --adapter
+         --work ${CMAKE_BINARY_DIR}/m3/sloppy)
+set_tests_properties(m3_adapter_flag_relaxes_lint PROPERTIES
+  PASS_REGULAR_EXPRESSION "gate 3/4 safe-subset lint: ok.*gate 4/4 differential fuzz: ok")
+if(NOT APPLE)
+  add_test(NAME m3_libstdcxx_has_move_only_function COMMAND styx check Csv.spec --spec-root ${PROJECT_SOURCE_DIR}/cpp/testdata/spec_input --impl ${PROJECT_SOURCE_DIR}/cpp/testdata/adapter/sloppy.hpp --type styx_test::Sloppy --fuzz-runs 2000 --runs 500 --adapter --stdlib libstdc++ -D SLOPPY_NEEDS_LIBSTDCXX
+           --work ${CMAKE_BINARY_DIR}/m3/libstdcxx)
+  set_tests_properties(m3_libstdcxx_has_move_only_function PROPERTIES
+    PASS_REGULAR_EXPRESSION "gate 4/4 differential fuzz: ok")
+endif()
+add_test(NAME m5_out_of_tree_source_check COMMAND styx check Tally.spec --spec-root ${PROJECT_SOURCE_DIR}/examples/tally --impl ${PROJECT_SOURCE_DIR}/examples/tally/tally_linked.hpp
+         --type example::LinkedTally --source ${PROJECT_SOURCE_DIR}/examples/tally/tally_c.c --runs 1000 --fuzz-runs 2000
+         --work ${CMAKE_BINARY_DIR}/m5/oot_source)
+set_tests_properties(m5_out_of_tree_source_check PROPERTIES
+  PASS_REGULAR_EXPRESSION "gate 4/4 differential fuzz: ok")
+foreach(known "" /distinct /undocumented)
+  file(MAKE_DIRECTORY ${CMAKE_BINARY_DIR}/m3/known_inside${known})
+  add_test(NAME cli_rejects_known_inside_work${known} COMMAND styx check Styx.RingBuffer.spec --impl x.hpp --type T --keep-going 2
+           --known ${CMAKE_BINARY_DIR}/m3/known_inside${known} --work ${CMAKE_BINARY_DIR}/m3/known_inside)
+  set_tests_properties(cli_rejects_known_inside_work${known} PROPERTIES
+    PASS_REGULAR_EXPRESSION "would be overwritten by this run")
+endforeach()
+file(MAKE_DIRECTORY ${CMAKE_BINARY_DIR}/m3/own_files/fuzz)
+add_test(NAME cli_never_deletes_own_files COMMAND styx check Styx.RingBuffer.spec --impl x.hpp --type T
+         --work ${CMAKE_BINARY_DIR}/m3/own_files)
+set_tests_properties(cli_never_deletes_own_files PROPERTIES
+  PASS_REGULAR_EXPRESSION "own_files/fuzz was not made by styx")
+add_test(NAME cli_rejects_missing_include_dir COMMAND styx check Styx.RingBuffer.spec --impl x.hpp --type T -I no/such/dir
+         --work ${CMAKE_BINARY_DIR}/m3/no_dir)
+set_tests_properties(cli_rejects_missing_include_dir PROPERTIES
+  PASS_REGULAR_EXPRESSION "include directory [^\n]*/no/such/dir not found")
+add_test(NAME m3_known_keeps_failure_whose_shrink_is_killed COMMAND styx check Csv.spec
+         --spec-root ${PROJECT_SOURCE_DIR}/cpp/testdata/spec_input --impl ${PROJECT_SOURCE_DIR}/cpp/testdata/spec_input/csv.hpp
+         --type styx_test::Csv -D CSV_DROP_LAST_MUTANT -D CSV_KILL_ON_SHRINK_MUTANT --backend prng --runs 2000 --keep-going 3
+         --known ${CMAKE_BINARY_DIR}/m3/keep_going/distinct --work ${CMAKE_BINARY_DIR}/m3/known_kill)
+set_tests_properties(m3_known_keeps_failure_whose_shrink_is_killed PROPERTIES
+  PASS_REGULAR_EXPRESSION "exit 137: stopped while shrinking a known failure\n.*styx: search incomplete" FIXTURES_REQUIRED spec_known)
 add_test(NAME m3_diff_agreeing_impls COMMAND styx check Csv.spec
          --spec-root ${PROJECT_SOURCE_DIR}/cpp/testdata/spec_input --impl ${PROJECT_SOURCE_DIR}/cpp/testdata/spec_input/csv.hpp
          --type styx_test::Csv --impl-b ${PROJECT_SOURCE_DIR}/cpp/testdata/spec_input/csv.hpp --type-b styx_test::Csv
          --runs 2000 --work ${CMAKE_BINARY_DIR}/m3/diff_agree)
-set_tests_properties(m3_diff_agreeing_impls PROPERTIES PASS_REGULAR_EXPRESSION "agree")
+set_tests_properties(m3_diff_agreeing_impls PROPERTIES PASS_REGULAR_EXPRESSION "agree" FIXTURES_SETUP diff_agree)
+add_test(NAME m3_diff_never_reads_old_recording COMMAND styx check Csv.spec
+         --spec-root ${PROJECT_SOURCE_DIR}/cpp/testdata/spec_input --impl ${PROJECT_SOURCE_DIR}/cpp/testdata/spec_input/csv.hpp
+         --type styx_test::Csv --impl-b ${PROJECT_SOURCE_DIR}/cpp/testdata/spec_input/csv.hpp --type-b styx_test::Csv
+         -D CSV_STARTUP_MUTANT --runs 2000 --work ${CMAKE_BINARY_DIR}/m3/diff_agree)
+set_tests_properties(m3_diff_never_reads_old_recording PROPERTIES
+  PASS_REGULAR_EXPRESSION "A .csv.hpp. stopped before it ran a trace.*gate 4/4 cross-impl differential: FAILED" FIXTURES_REQUIRED diff_agree)
 add_test(NAME m3_diff_finds_divergent_impl COMMAND styx check Csv.spec
          --spec-root ${PROJECT_SOURCE_DIR}/cpp/testdata/spec_input --impl ${PROJECT_SOURCE_DIR}/cpp/testdata/spec_input/csv.hpp
          --type styx_test::Csv --impl-b ${PROJECT_SOURCE_DIR}/cpp/testdata/spec_input/csv_variant.hpp
@@ -406,7 +489,7 @@ add_test(NAME m3_diff_flags_shared_spec_break COMMAND styx check Csv.spec
          --type styx_test::Csv --impl-b ${PROJECT_SOURCE_DIR}/cpp/testdata/spec_input/csv.hpp --type-b styx_test::Csv
          -D CSV_SEVEN_MUTANT --runs 2000 --work ${CMAKE_BINARY_DIR}/m3/diff_shared)
 set_tests_properties(m3_diff_flags_shared_spec_break PROPERTIES
-  PASS_REGULAR_EXPRESSION "[1-9][0-9]* traces where csv.hpp and csv.hpp agree with each other but both fail the check \\(exit 1\\); check the spec first")
+  PASS_REGULAR_EXPRESSION "shrunk to 1 op\\(s\\).*[1-9][0-9]* traces where A \\(csv.hpp\\) and B \\(csv.hpp\\) agree with each other but both fail the check \\(exit 1\\). check the spec first")
 add_test(NAME m3_diff_both_crash_is_reported COMMAND styx check Csv.spec
          --spec-root ${PROJECT_SOURCE_DIR}/cpp/testdata/spec_input --impl ${PROJECT_SOURCE_DIR}/cpp/testdata/spec_input/csv.hpp
          --type styx_test::Csv --impl-b ${PROJECT_SOURCE_DIR}/cpp/testdata/spec_input/csv.hpp --type-b styx_test::Csv
@@ -539,7 +622,7 @@ set_tests_properties(m3_diff_both_allowed_diverges PROPERTIES
 add_test(NAME m3_diff_spec_breaks_skips_allowed COMMAND styx ${STYX_DIFF_PICK} --type-b styx_test::PickHigh --spec-breaks
          --work ${CMAKE_BINARY_DIR}/m3/pick_breaks)
 set_tests_properties(m3_diff_spec_breaks_skips_allowed PROPERTIES
-  PASS_REGULAR_EXPRESSION "[1-9][0-9]* divergent traces skipped because the spec accepts both sides.*no divergence between pick.hpp and pick.hpp that the spec rejects")
+  PASS_REGULAR_EXPRESSION "[1-9][0-9]* divergent traces skipped because the spec accepts both sides.*no divergence between A \\(pick.hpp\\) and B \\(pick.hpp\\) that the spec rejects")
 add_test(NAME m3_diff_spec_breaks_reports_break COMMAND styx ${STYX_DIFF_PICK} --type-b styx_test::PickBroken --spec-breaks
          --work ${CMAKE_BINARY_DIR}/m3/pick_broken)
 set_tests_properties(m3_diff_spec_breaks_reports_break PROPERTIES

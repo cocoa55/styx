@@ -68,6 +68,10 @@ class Adapter {
     const bool is_producer = std::holds_alternative<OpTryPush>(op) || std::holds_alternative<OpTryEmplace>(op);
     return is_producer ? tid == 0 : tid == 1;
   }
+#elifdef STYX_MPMC_BLOCKING_DEADLOCK
+  [[nodiscard]] static bool allows_op(std::size_t, std::size_t, const spec::Op& op) noexcept {
+    return std::holds_alternative<OpTryPop>(op);
+  }
 #endif
 
   [[nodiscard]] static std::expected<Adapter, spec::InitError> create(const spec::Config& config) {
