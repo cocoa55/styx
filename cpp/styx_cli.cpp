@@ -1304,12 +1304,12 @@ int run_collect(const Options& o, const fs::path& driver, const fs::path& lake_d
   return first;
 }
 
-std::optional<std::string> known_in(const fs::path& work, const std::vector<std::string>& dirs) {
+std::optional<std::string> known_in(const fs::path& work, const std::vector<std::string>& dirs, bool cleans_distinct) {
   const fs::path root = fs::canonical(work);
   for (const auto& dir : dirs) {
     const fs::path rel = fs::canonical(dir).lexically_relative(root);
     const std::string top = rel.empty() ? std::string() : rel.begin()->string();
-    if (top == "." || top == "distinct" || top == "undocumented" || top == "fuzz") return dir;
+    if (top == "." || top == "undocumented" || (cleans_distinct && top == "distinct")) return dir;
   }
   return std::nullopt;
 }
@@ -1323,10 +1323,19 @@ int check(const Options& o) {
   const fs::path oracle = oracle_dir / ("libstyx_oracle_" + snake + std::string(STYX_SHLIB_EXT));
   const fs::path lake_dir = o.spec_root ? work / "lake" : fs::path(STYX_SOURCE_DIR);
   fs::create_directories(work);
-  if (const auto known = known_in(work, o.known)) {
+  if (const auto known = known_in(work, o.known, o.keep_going > 1)) {
     std::fprintf(stderr, "styx: --known %s would be overwritten by this run; copy it elsewhere first\n", known->c_str());
     return kUsage;
   }
+  const fs::path marker = work / ".styx-work";
+  const bool made_by_styx = fs::exists(marker) || fs::exists(gen / (snake + "_contract.hpp"));
+  for (const char* cleaned : {"distinct", "undocumented", "fuzz"}) {
+    if (made_by_styx || !fs::exists(work / cleaned)) continue;
+    std::fprintf(stderr, "styx: %s was not made by styx and would be deleted; pass another --work directory\n",
+                 (work / cleaned).c_str());
+    return kUsage;
+  }
+  write_text_if_changed(marker, "");
   if (!fs::exists(impl)) {
     std::fprintf(stderr, "styx: implementation header %s not found\n", impl.c_str());
     return kUsage;

@@ -441,11 +441,16 @@ set_tests_properties(m5_out_of_tree_source_check PROPERTIES
   PASS_REGULAR_EXPRESSION "gate 4/4 differential fuzz: ok")
 foreach(known "" /distinct /undocumented)
   file(MAKE_DIRECTORY ${CMAKE_BINARY_DIR}/m3/known_inside${known})
-  add_test(NAME cli_rejects_known_inside_work${known} COMMAND styx check Styx.RingBuffer.spec --impl x.hpp --type T
+  add_test(NAME cli_rejects_known_inside_work${known} COMMAND styx check Styx.RingBuffer.spec --impl x.hpp --type T --keep-going 2
            --known ${CMAKE_BINARY_DIR}/m3/known_inside${known} --work ${CMAKE_BINARY_DIR}/m3/known_inside)
   set_tests_properties(cli_rejects_known_inside_work${known} PROPERTIES
     PASS_REGULAR_EXPRESSION "would be overwritten by this run")
 endforeach()
+file(MAKE_DIRECTORY ${CMAKE_BINARY_DIR}/m3/own_files/fuzz)
+add_test(NAME cli_never_deletes_own_files COMMAND styx check Styx.RingBuffer.spec --impl x.hpp --type T
+         --work ${CMAKE_BINARY_DIR}/m3/own_files)
+set_tests_properties(cli_never_deletes_own_files PROPERTIES
+  PASS_REGULAR_EXPRESSION "own_files/fuzz was not made by styx")
 add_test(NAME cli_rejects_missing_include_dir COMMAND styx check Styx.RingBuffer.spec --impl x.hpp --type T -I no/such/dir
          --work ${CMAKE_BINARY_DIR}/m3/no_dir)
 set_tests_properties(cli_rejects_missing_include_dir PROPERTIES
