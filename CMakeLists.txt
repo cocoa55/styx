@@ -335,6 +335,10 @@ add_test(NAME m3_unboxed_state COMMAND styx check Query.spec
          --type styx_test::Query --backend prng --runs 2000 --work ${CMAKE_BINARY_DIR}/m3/unboxed)
 set_tests_properties(m3_unboxed_state PROPERTIES
   PASS_REGULAR_EXPRESSION "[1-9][0-9]* traces were refused at setup, so none of their actions ran\n.*gate 4/4 differential fuzz: ok")
+add_test(NAME m3_leaves_old_trace COMMAND styx check Csv.spec
+         --spec-root ${PROJECT_SOURCE_DIR}/cpp/testdata/spec_input --impl ${PROJECT_SOURCE_DIR}/cpp/testdata/spec_input/csv.hpp
+         --type styx_test::Csv --backend prng --runs 2000 -D CSV_SEVEN_MUTANT --work ${CMAKE_BINARY_DIR}/m3/reuse_old_trace)
+set_tests_properties(m3_leaves_old_trace PROPERTIES PASS_REGULAR_EXPRESSION "xs :=" FIXTURES_SETUP old_trace)
 add_test(NAME m3_known_class_skips_failures COMMAND styx check Csv.spec
          --spec-root ${PROJECT_SOURCE_DIR}/cpp/testdata/spec_input --impl ${PROJECT_SOURCE_DIR}/cpp/testdata/spec_input/csv.hpp
          --type styx_test::Csv --backend prng --runs 2000
@@ -347,6 +351,11 @@ add_test(NAME m3_known_class_is_not_a_side_failure COMMAND styx check Limit.spec
          --known-class "seek: response (spec true, impl false)" --work ${CMAKE_BINARY_DIR}/m3/known_class_side)
 set_tests_properties(m3_known_class_is_not_a_side_failure PROPERTIES
   PASS_REGULAR_EXPRESSION "traces skipped by --known-class" FAIL_REGULAR_EXPRESSION "seen only while shrinking")
+add_test(NAME m3_startup_crash_never_shows_old_trace COMMAND styx check Csv.spec
+         --spec-root ${PROJECT_SOURCE_DIR}/cpp/testdata/spec_input --impl ${PROJECT_SOURCE_DIR}/cpp/testdata/spec_input/csv.hpp
+         --type styx_test::Csv --backend prng --runs 2000 -D CSV_STARTUP_MUTANT --work ${CMAKE_BINARY_DIR}/m3/reuse_old_trace)
+set_tests_properties(m3_startup_crash_never_shows_old_trace PROPERTIES
+  PASS_REGULAR_EXPRESSION "gate 4/4 differential fuzz: FAILED" FAIL_REGULAR_EXPRESSION "xs :=" FIXTURES_REQUIRED old_trace)
 add_test(NAME m3_unchanged_check_reuses_build COMMAND styx check Csv.spec
          --spec-root ${PROJECT_SOURCE_DIR}/cpp/testdata/spec_input --impl ${PROJECT_SOURCE_DIR}/cpp/testdata/spec_input/csv.hpp
          --type styx_test::Csv --backend prng --runs 2000
@@ -450,7 +459,7 @@ add_test(NAME m3_diff_never_reads_old_recording COMMAND styx check Csv.spec
          --type styx_test::Csv --impl-b ${PROJECT_SOURCE_DIR}/cpp/testdata/spec_input/csv.hpp --type-b styx_test::Csv
          -D CSV_STARTUP_MUTANT --runs 2000 --work ${CMAKE_BINARY_DIR}/m3/diff_agree)
 set_tests_properties(m3_diff_never_reads_old_recording PROPERTIES
-  PASS_REGULAR_EXPRESSION "stopped at trace 0.*gate 4/4 cross-impl differential: FAILED" FIXTURES_REQUIRED diff_agree)
+  PASS_REGULAR_EXPRESSION "A .csv.hpp. stopped before it ran a trace.*gate 4/4 cross-impl differential: FAILED" FIXTURES_REQUIRED diff_agree)
 add_test(NAME m3_diff_finds_divergent_impl COMMAND styx check Csv.spec
          --spec-root ${PROJECT_SOURCE_DIR}/cpp/testdata/spec_input --impl ${PROJECT_SOURCE_DIR}/cpp/testdata/spec_input/csv.hpp
          --type styx_test::Csv --impl-b ${PROJECT_SOURCE_DIR}/cpp/testdata/spec_input/csv_variant.hpp

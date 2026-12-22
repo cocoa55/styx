@@ -852,8 +852,9 @@ int run_diff(const Options& o, const fs::path& gen, const std::string& snake, co
   const fs::path rec_a = work / "a.rec";
   const fs::path rec_b = work / "b.rec";
   std::error_code stale;
-  fs::remove(rec_a, stale);
-  fs::remove(rec_b, stale);
+  for (const char* file : {"a.rec", "b.rec", "diff.trace", "shared.trace", "stopped.trace", "stopped.trace.min"}) {
+    fs::remove(work / file, stale);
+  }
   static_cast<void>(
       run({da->string(), "--max-ops", o.max_ops, "--diff-judge", "--diff-record", o.seed, o.runs, rec_a.string()}));
   std::vector<std::string> record_b{db->string(), "--max-ops", o.max_ops, "--diff-record", o.seed, o.runs, rec_b.string()};
@@ -956,6 +957,11 @@ int run_diff(const Options& o, const fs::path& gen, const std::string& snake, co
     const fs::path trace = work / "stopped.trace";
     static_cast<void>(
         run({da->string(), "--max-ops", o.max_ops, "--diff-dump", o.seed, std::to_string(*idx), trace.string()}));
+    if (!fs::exists(trace)) {
+      std::printf("styx: %s stopped before it ran a trace\n", name_a.c_str());
+      gate(4, "cross-impl differential", 1);
+      return kGateFailed;
+    }
     const int va = run({da->string(), "--replay-trace", trace.string()});
     const int vb = run({db->string(), "--replay-trace", trace.string()});
     if (va == 80 || va == 2 || vb == 80 || vb == 2) {
@@ -1469,6 +1475,7 @@ int check(const Options& o) {
   const fs::path gaps = work / "undocumented";
   std::error_code ec;
   fs::remove(artifact, ec);
+  fs::remove(artifact.string() + ".min", ec);
   fs::remove_all(gaps, ec);
   fs::create_directories(gaps);
 
