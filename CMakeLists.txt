@@ -444,7 +444,13 @@ add_test(NAME m3_diff_agreeing_impls COMMAND styx check Csv.spec
          --spec-root ${PROJECT_SOURCE_DIR}/cpp/testdata/spec_input --impl ${PROJECT_SOURCE_DIR}/cpp/testdata/spec_input/csv.hpp
          --type styx_test::Csv --impl-b ${PROJECT_SOURCE_DIR}/cpp/testdata/spec_input/csv.hpp --type-b styx_test::Csv
          --runs 2000 --work ${CMAKE_BINARY_DIR}/m3/diff_agree)
-set_tests_properties(m3_diff_agreeing_impls PROPERTIES PASS_REGULAR_EXPRESSION "agree")
+set_tests_properties(m3_diff_agreeing_impls PROPERTIES PASS_REGULAR_EXPRESSION "agree" FIXTURES_SETUP diff_agree)
+add_test(NAME m3_diff_never_reads_old_recording COMMAND styx check Csv.spec
+         --spec-root ${PROJECT_SOURCE_DIR}/cpp/testdata/spec_input --impl ${PROJECT_SOURCE_DIR}/cpp/testdata/spec_input/csv.hpp
+         --type styx_test::Csv --impl-b ${PROJECT_SOURCE_DIR}/cpp/testdata/spec_input/csv.hpp --type-b styx_test::Csv
+         -D CSV_STARTUP_MUTANT --runs 2000 --work ${CMAKE_BINARY_DIR}/m3/diff_agree)
+set_tests_properties(m3_diff_never_reads_old_recording PROPERTIES
+  PASS_REGULAR_EXPRESSION "stopped at trace 0.*gate 4/4 cross-impl differential: FAILED" FIXTURES_REQUIRED diff_agree)
 add_test(NAME m3_diff_finds_divergent_impl COMMAND styx check Csv.spec
          --spec-root ${PROJECT_SOURCE_DIR}/cpp/testdata/spec_input --impl ${PROJECT_SOURCE_DIR}/cpp/testdata/spec_input/csv.hpp
          --type styx_test::Csv --impl-b ${PROJECT_SOURCE_DIR}/cpp/testdata/spec_input/csv_variant.hpp

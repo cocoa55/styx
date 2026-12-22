@@ -851,6 +851,9 @@ int run_diff(const Options& o, const fs::path& gen, const std::string& snake, co
 
   const fs::path rec_a = work / "a.rec";
   const fs::path rec_b = work / "b.rec";
+  std::error_code stale;
+  fs::remove(rec_a, stale);
+  fs::remove(rec_b, stale);
   static_cast<void>(
       run({da->string(), "--max-ops", o.max_ops, "--diff-judge", "--diff-record", o.seed, o.runs, rec_a.string()}));
   std::vector<std::string> record_b{db->string(), "--max-ops", o.max_ops, "--diff-record", o.seed, o.runs, rec_b.string()};
