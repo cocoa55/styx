@@ -78,6 +78,11 @@ def intWidth? : Name → Option (Bool × Nat)
 def isUnit (ty : Expr) : Bool :=
   ty.isConstOf ``Unit || ty.isAppOfArity ``PUnit 0 || ty.getAppFn.isConstOf ``PUnit
 
+def unfoldAbbrevs (ty : Expr) : MetaM Expr := do
+  Meta.transform (← instantiateMVars ty) (post := fun e => do
+    let e ← whnfR e
+    return .done (if e.isConstOf ``PUnit then mkConst ``Unit else e))
+
 def ctorFields (ctor : Name) : MetaM (Array (String × Expr)) := do
   let info ← getConstInfoCtor ctor
   forallTelescopeReducing info.type fun args _ => do
@@ -91,7 +96,7 @@ def ctorFields (ctor : Name) : MetaM (Array (String × Expr)) := do
           if s.all (fun c => c.isAlphanum || c == '_') && s.all (fun c : Char => c.toNat < 128) && !s.isEmpty
             then ident s else pure s!"f{i - info.numParams}"
         | _ => pure s!"f{i - info.numParams}"
-      let ty ← instantiateMVars decl.type
+      let ty ← unfoldAbbrevs decl.type
       if ty.hasFVar then throwError "styx-codegen: dependent field in `{ctor}` is not supported"
       out := out.push (nm, ty)
     return out
@@ -192,6 +197,26 @@ def ctorRanges (c : Name) : MetaM (Array (Option (Int × Int))) := do
       out := out.push (Styx.Range.get? env (c ++ (← x.fvarId!.getDecl).userName))
     return out
 
+def fieldFavored (n : Name) : MetaM (Array (Option (List Int))) := do
+  let env ← getEnv
+  unless isStructure env n do return #[]
+  return (getStructureFields env n).map fun f => Styx.Range.favored? env (n ++ f)
+
+def ctorFavored (c : Name) : MetaM (Array (Option (List Int))) := do
+  let env ← getEnv
+  let some (.ctorInfo info) := env.find? c | return #[]
+  forallTelescopeReducing info.type fun xs _ => do
+    let mut out := #[]
+    for x in xs[info.numParams:] do
+      out := out.push (Styx.Range.favored? env (c ++ (← x.fvarId!.getDecl).userName))
+    return out
+
+def weights? (ctors : Array Name) : MetaM (Option String) := do
+  let env ← getEnv
+  let ws := ctors.map (Styx.Range.weight? env)
+  unless ws.any (·.isSome) do return none
+  return some (", ".intercalate (ws.map fun w => s!"{w.getD 1}U").toList)
+
 def intLiteralOf (ty : Expr) (v : Int) : Option String := do
   let (signed, w) ← intWidth? (← ty.constName?)
   return intLiteral signed w v
@@ -226,10 +251,55 @@ def emitType (t : UserType) : M String := do
       alts := alts.push cs
     return out ++ s!"using {name} = std::variant<{", ".intercalate alts.toList}>;\n\n"
 
-def emitCodec (ns : String) (t : UserType) : M String := do
+def warnRenamed (t : UserType) : M Unit := do
+  let note := fun (kind raw cpp : String) =>
+    IO.eprintln s!"styx-codegen: {kind} `{raw}` of `{t.name}` is `{cpp}` in C++, because `{raw}` is a C++ keyword"
+  let ctor := fun (c : Name) (cpp : MetaM String) => do
+    let raw := c.componentsRev.head!.toString (escape := false)
+    if cppKeywords.contains raw then note "constructor" raw (← cpp)
+  let fields := fun (fs : Array (String × Expr)) => do
+    for (f, _) in fs do
+      let raw := (f.dropEnd 1).toString
+      if f.endsWith "_" && cppKeywords.contains raw then note "field" raw f
+  match t.shape with
+  | .enum ctors => for c in ctors do ctor c (lastName c)
+  | .struct _ fs => fields fs
+  | .variant ctors =>
+    for (c, fs) in ctors do
+      ctor c (ctorStructName t.name c)
+      fields fs
+
+def emitSimpler (ns q : String) (t : UserType) (ctors : Array (Name × Array (String × Expr))) : M String := do
+  let mut body := ""
+  for i in [1:ctors.size] do
+    let from_ := ctors[i]!.2
+    let mut rows := ""
+    for j in [0:i] do
+      let (c, fields) := ctors[j]!
+      let turns := if fields.isEmpty then 1 else max 1 (from_.filter fun f => fields.any (·.2 == f.2)).size
+      let mut seen : Array String := #[]
+      for turn in [0:turns] do
+        let mut vals := #[]
+        let mut used : Array Expr := #[]
+        for (_, ty) in fields do
+          let same := from_.filter (·.2 == ty)
+          let at_ := (used.filter (· == ty)).size
+          used := used.push ty
+          vals := vals.push <| if same.isEmpty then "{}" else s!"v->{same[(at_ + turn) % same.size]!.1}"
+        let row := s!"      out.emplace_back({ns}::{← ctorStructName t.name c}\{{", ".intercalate vals.toList}});\n"
+        unless seen.contains row do
+          seen := seen.push row
+          rows := rows ++ row
+    let used := (rows.splitOn "v->").length > 1
+    let test := if used then s!"const auto* v = std::get_if<{i}>(&value)" else s!"value.index() == {i}U"
+    body := body ++ s!"    if ({test}) \{\n{rows}    }\n"
+  return s!"template <>\nstruct Simpler<{q}> \{\n  static std::vector<{q}> of(const {q}& value) \{\n    std::vector<{q}> out;\n{body}    return out;\n  }\n};\n\n"
+
+def emitCodec (ns : String) (t : UserType) (isOp : Bool) : M String := do
   let name ← lastName t.name
   let q := s!"{ns}::{name}"
-  let structCodec (qn label : String) (fields : Array (String × Expr)) (ranges : Array (Option (Int × Int))) : M String := do
+  let structCodec (qn label : String) (fields : Array (String × Expr)) (ranges : Array (Option (Int × Int)))
+      (favored : Array (Option (List Int))) : M String := do
     let mut enc := ""
     let mut dec := ""
     let mut vals := #[]
@@ -259,6 +329,13 @@ def emitCodec (ns : String) (t : UserType) : M String := do
           if hi != 2 ^ 32 - 1 then oks := oks.push s!"value.{f}.size() <= {hi}U"
         else arbs := arbs.push s!"Codec<{cq}>::arbitrary(rng)"
       | _, _ => arbs := arbs.push s!"Codec<{cq}>::arbitrary(rng)"
+      if let some vs := favored[i]?.join then
+        if let some (lo, hi) := ranges[i]?.join then
+          for v in vs do
+            unless lo ≤ v && v ≤ hi do
+              throwError "styx-codegen: cpp_favor value {v} of field `{f}` is outside its cpp_range ({lo}, {hi})"
+        let lits := vs.filterMap (intLiteralOf ty)
+        arbs := arbs.set! i s!"arbitrary_favored(rng, std::array<{cq}, {lits.length}>\{{", ".intercalate lits}}, [&] \{ return {arbs[i]!}; })"
     let encBody := if fields.isEmpty then "    static_cast<void>(out);\n    static_cast<void>(value);\n" else enc
     let decBody := if fields.isEmpty then "    static_cast<void>(in);\n" else dec
     let arbBody := if fields.isEmpty then "    static_cast<void>(rng);\n" else ""
@@ -281,15 +358,21 @@ def emitCodec (ns : String) (t : UserType) : M String := do
     return rangesSpec ++ candSpec ++ labelSpec ++ sketchSpec ++ diffSpec ++ s!"template <>\nstruct Codec<{qn}> \{\n  static void encode(std::vector<std::uint8_t>& out, const {qn}& value) \{\n{encBody}  }\n  static std::optional<{qn}> decode(ByteCursor& in) \{\n{decBody}    return {qn}\{{", ".intercalate vals.toList}};\n  }\n  template <class R>\n  static {qn} arbitrary(R& rng) \{\n{arbBody}    return {qn}\{{", ".intercalate arbs.toList}};\n  }\n};\n\n"
   match t.shape with
   | .enum ctors =>
+    let pick := match ← weights? ctors with
+      | some ws => s!"weighted_pick(rng, std::array<std::uint32_t, {ctors.size}>\{{ws}})"
+      | none => s!"rng.next_u64() % {ctors.size}U"
     let names ← ctors.mapM fun c => lastName c
     let cases := String.join (names.toList.map fun c => s!"      case {q}::{c}: return \"{c}\";\n")
     let labelSpec := s!"template <>\nstruct Label<{q}> \{\n  static std::string of({q} value) \{\n    switch (value) \{\n{cases}    }\n    return \"?\";\n  }\n};\n\ntemplate <>\nstruct Sketch<{q}> \{\n  static std::string of({q} value) \{ return Label<{q}>::of(value); }\n};\n\n"
-    return labelSpec ++ s!"template <>\nstruct Codec<{q}> \{\n  static void encode(std::vector<std::uint8_t>& out, {q} value) \{\n    out.push_back(static_cast<std::uint8_t>(value));\n  }\n  static std::optional<{q}> decode(ByteCursor& in) \{\n    const auto tag = in.read_u8();\n    if (!tag || *tag >= {ctors.size}U) return std::nullopt;\n    return static_cast<{q}>(*tag);\n  }\n  template <class R>\n  static {q} arbitrary(R& rng) \{\n    return static_cast<{q}>(rng.next_u64() % {ctors.size}U);\n  }\n};\n\n"
-  | .struct _ fields => structCodec q name fields (← fieldRanges t.name)
+    return labelSpec ++ s!"template <>\nstruct Codec<{q}> \{\n  static void encode(std::vector<std::uint8_t>& out, {q} value) \{\n    out.push_back(static_cast<std::uint8_t>(value));\n  }\n  static std::optional<{q}> decode(ByteCursor& in) \{\n    const auto tag = in.read_u8();\n    if (!tag || *tag >= {ctors.size}U) return std::nullopt;\n    return static_cast<{q}>(*tag);\n  }\n  template <class R>\n  static {q} arbitrary(R& rng) \{\n    return static_cast<{q}>({pick});\n  }\n};\n\n"
+  | .struct _ fields => structCodec q name fields (← fieldRanges t.name) (← fieldFavored t.name)
   | .variant ctors =>
     let mut out := ""
     for (c, fs) in ctors do
-      out := out ++ (← structCodec s!"{ns}::{← ctorStructName t.name c}" (← lastName c) fs (← ctorRanges c))
+      out := out ++ (← structCodec s!"{ns}::{← ctorStructName t.name c}" (← lastName c) fs (← ctorRanges c) (← ctorFavored c))
+    if !isOp && ctors.size > 1 then out := out ++ (← emitSimpler ns q t ctors)
+    if let some ws ← weights? (ctors.map (·.1)) then
+      out := out ++ s!"template <>\nstruct Weights<{q}> \{\n  static constexpr std::array<std::uint32_t, {ctors.size}> values\{{ws}};\n};\n\n"
     return out
 
 def cppQualify (_ns : String) (cty : String) : String := cty
@@ -465,13 +548,13 @@ def blobLit (bs : Array UInt8) : String := Id.run do
     i := i + 24
   return out
 
-def mutants (bs : List UInt8) : List (List UInt8) := Id.run do
-  let mut out := (List.range bs.length).map bs.take
-  out := out ++ [bs ++ [0]]
+def mutants (bs : List UInt8) : Array (List UInt8) := Id.run do
+  let mut out := ((List.range bs.length).map bs.take).toArray
+  out := out.push (bs ++ [0])
   for i in [0:bs.length] do
     let b := bs[i]!
     for v in [0, 0xff, b + 1] do
-      if v != b then out := out ++ [bs.set i v]
+      if v != b then out := out.push (bs.set i v)
   return out
 
 def runtime : String := include_str "runtime.hpp"
@@ -484,10 +567,15 @@ unsafe def generate (specName : Name) (outDir : System.FilePath) : MetaM Unit :=
   unless specTy.isAppOf `Styx.StateMachineSpec || isRelational do
     throwError "styx-codegen: `{specName}` is neither a Styx.StateMachineSpec nor a Styx.RelationalSpec"
   let a := specTy.getAppArgs
-  let (configTy, opTy, responseTy, observableTy, initErrTy) := (a[0]!, a[2]!, a[3]!, a[4]!, a[5]!)
+  let configTy ← unfoldAbbrevs a[0]!
+  let opTy ← unfoldAbbrevs a[2]!
+  let responseTy ← unfoldAbbrevs a[3]!
+  let observableTy ← unfoldAbbrevs a[4]!
+  let initErrTy ← unfoldAbbrevs a[5]!
   let stateTy := a[1]!
   let hasEq := (← Meta.synthInstance? (← mkAppM ``BEq #[stateTy])).isSome
   let hasHash := (← Meta.synthInstance? (← mkAppM ``Hashable #[stateTy])).isSome
+  let hasSilent := (← Meta.synthInstance? (← mkAppM `Styx.SpecSilent #[stateTy, opTy])).isSome
   let specPrefix := specName.getPrefix
   let base ← lastName specPrefix
   let file := snake base
@@ -501,6 +589,7 @@ unsafe def generate (specName : Name) (outDir : System.FilePath) : MetaM Unit :=
     let st ← get
     let mut types := ""
     for t in st.order do
+      warnRenamed t
       types := types ++ (← emitType t)
     let mut aliases := ""
     for (r, c) in roleTys do
@@ -517,7 +606,7 @@ unsafe def generate (specName : Name) (outDir : System.FilePath) : MetaM Unit :=
       s!"#endif\n"
     let mut codecs := ""
     for t in st.order do
-      codecs := codecs ++ (← emitCodec ns t)
+      codecs := codecs ++ (← emitCodec ns t (opTy.isConstOf t.name))
     let mut golden := ""
     let mut mutation := ""
     let mut tables := ""
@@ -532,10 +621,13 @@ unsafe def generate (specName : Name) (outDir : System.FilePath) : MetaM Unit :=
       let encoded ← evalByteLists (← ss.mapM fun (e, _) => mkAppM `Styx.WireCodec.encode #[e])
       let label := s!"{← ppExpr ty}"
       let mut ms : Array (List UInt8) := #[]
+      let mut seen : Std.HashSet (List UInt8) := Std.HashSet.ofList encoded.toList
       for i in [0:ss.size] do
         golden := golden ++ s!"  failures += styx::check_golden<{cty}>(\"{label}#{i}\", {ss[i]!.2}, {bytesLit encoded[i]!});\n"
         for m in mutants encoded[i]! do
-          unless ms.contains m || encoded.contains m do ms := ms.push m
+          unless seen.contains m do
+            seen := seen.insert m
+            ms := ms.push m
       let stride := (ms.size + maxMutants - 1) / maxMutants
       let picked := (Array.range ms.size).filterMap fun j => if j % (max stride 1) == 0 then ms[j]? else none
       let results ← evalReencode ty picked
@@ -578,12 +670,13 @@ unsafe def generate (specName : Name) (outDir : System.FilePath) : MetaM Unit :=
     tables := s!"inline constexpr std::array<std::uint8_t, {blob.size}> kVectors\{\{\n{blobLit blob}}};\n\n" ++ tables
     let relFlag := if isRelational then "true" else "false"
     let eqFlag := if hasEq then "true" else "false"
+    let silentFlag := if hasSilent then "true" else "false"
     let hashFlag := if hasHash then "true" else "false"
     let harness :=
       s!"#pragma once\n\n#include \"{file}_contract.hpp\"\n\n{runtime}\nnamespace styx \{\n\n{codecs}}\n\n" ++
       s!"namespace {ns} \{\n\n" ++
       "struct Trace {\n  spec::Config config{};\n  std::vector<spec::Op> ops;\n};\n\n" ++
-      s!"struct Harness \{\n  using Config = spec::Config;\n  using Op = spec::Op;\n  using Response = spec::Response;\n  using Observable = spec::Observable;\n  using InitError = spec::InitError;\n  static constexpr bool relational = {relFlag};\n  static constexpr bool state_has_beq = {eqFlag};\n  static constexpr bool state_has_hashable = {hashFlag};\n  static constexpr std::string_view name = \"{file}\";\n};\n\n" ++
+      s!"struct Harness \{\n  using Config = spec::Config;\n  using Op = spec::Op;\n  using Response = spec::Response;\n  using Observable = spec::Observable;\n  using InitError = spec::InitError;\n  static constexpr bool relational = {relFlag};\n  static constexpr bool spec_can_be_silent = {silentFlag};\n  static constexpr bool state_has_beq = {eqFlag};\n  static constexpr bool state_has_hashable = {hashFlag};\n  static constexpr std::string_view name = \"{file}\";\n};\n\n" ++
       "[[nodiscard]] inline std::optional<Trace> decode_trace(std::span<const std::uint8_t> bytes) {\n  styx::ByteCursor in(bytes);\n  auto config = styx::Codec<spec::Config>::decode(in);\n  if (!config) return std::nullopt;\n  Trace trace{*config, {}};\n  while (!in.at_end()) {\n    auto op = styx::Codec<spec::Op>::decode(in);\n    if (!op) return std::nullopt;\n    trace.ops.push_back(*op);\n  }\n  return trace;\n}\n\n" ++
       "template <Implementation T>\n[[nodiscard]] std::vector<std::uint8_t> execute_trace(const Trace& trace) {\n  std::vector<std::uint8_t> out;\n  auto created = T::create(trace.config);\n  if (!created) {\n    out.push_back(1);\n    styx::Codec<spec::InitError>::encode(out, created.error());\n    return out;\n  }\n  out.push_back(0);\n  T& machine = *created;\n  styx::Codec<spec::Observable>::encode(out, std::as_const(machine).observe());\n  for (const auto& op : trace.ops) {\n    styx::Codec<spec::Response>::encode(out, machine.step(op));\n    styx::Codec<spec::Observable>::encode(out, std::as_const(machine).observe());\n  }\n  return out;\n}\n\n" ++
       "template <Implementation T>\n[[nodiscard]] std::optional<std::vector<std::uint8_t>> run_bytes(std::span<const std::uint8_t> bytes) {\n  auto trace = decode_trace(bytes);\n  if (!trace) return std::nullopt;\n  return execute_trace<T>(*trace);\n}\n\n" ++

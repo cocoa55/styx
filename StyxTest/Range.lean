@@ -65,4 +65,36 @@ run_meta do
 /-- error: cpp_range: `StyxTest.Range.notAField` is not a constructor -/
 #guard_msgs in cpp_range notAField x (0, 1)
 
+cpp_weight Op.name 5
+cpp_favor Op.put key [7, 0]
+cpp_favor Cfg delta [-3, 2]
+
+run_meta do
+  let env ← Lean.getEnv
+  unless Styx.Range.weight? env ``Op.name == some 5 && Styx.Range.weight? env ``Op.reset == none &&
+      Styx.Range.favored? env (``Op.put ++ `key) == some [7, 0] &&
+      Styx.Range.favored? env ``Cfg.delta == some [-3, 2] do
+    Lean.throwError "cpp_weight or cpp_favor was not recorded"
+
+/-- error: cpp_weight: weight 0 is not between 1 and 1000 -/
+#guard_msgs in cpp_weight Op.reset 0
+
+/-- error: cpp_weight: `StyxTest.Range.Cfg` has only one constructor -/
+#guard_msgs in cpp_weight Cfg.mk 2
+
+/-- error: cpp_weight: `StyxTest.Range.notAField` is not a constructor -/
+#guard_msgs in cpp_weight notAField 2
+
+/-- error: cpp_favor: 300 is outside the range of `UInt8` -/
+#guard_msgs in cpp_favor Op.put key [300]
+
+/-- error: cpp_favor: `StyxTest.Range.Op.name` field `s` has type `String`, not a fixed-width integer -/
+#guard_msgs in cpp_favor Op.name s [1]
+
+/-- error: cpp_favor: `StyxTest.Range.Op.put` has no field `other` -/
+#guard_msgs in cpp_favor Op.put other [1]
+
+/-- error: cpp_favor: `StyxTest.Range.notAField` is not a constructor or a structure -/
+#guard_msgs in cpp_favor notAField x [1]
+
 end StyxTest.Range

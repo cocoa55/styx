@@ -16,6 +16,8 @@ structure StateMachineSpec (Config State Op Response Observable InitErr : Type)
 - `RelationalSpec` replaces `step : State → Op → State × Response` with `check : State → Op → Response → Option State` (and `inv_check`) for non-deterministic or certifying algorithms (e.g., allocators, graph algorithms, solvers). `Oracle.step` decodes `Op ++ Response` and returns `#[1]` on acceptance or `#[0]` on rejection without mutating state.
 - `deriving WireCodec` synthesizes Lean codecs at elaboration time (zero circular `lake` builds) + round-trip law `∀ x rest, decode (encode x ++ rest) = .ok (x, rest)`, a field of the class, so every codec carries its proof.
 - `attribute [cpp_range(min, max)] S.field` bounds a fixed-width integer field of structure `S` (fields cannot carry attributes directly). The C++ generator draws that field from `[min, max]` (endpoints weighted), golden samples stay in range, and the shrinker rejects out-of-range candidates. The Lean spec still decides every value it decodes. On a `List`/`Array`/`ByteArray` field, `cpp_range(min, max)` bounds its length instead. For a constructor argument, write `cpp_range Op.ctor field (min, max)` after the inductive; it takes the same types and bounds.
+- `cpp_weight Op.ctor n` (`1` to `1000`, default `1`) makes the generator draw a constructor `n` times as often as one with weight `1`. `cpp_favor Op.ctor field [v, ...]` (or `cpp_favor S field [...]`) draws one of the listed integers a quarter of the time; use it for exact limits and one past them. Both change only which traces run, never what the spec accepts. A spec without them generates the same traces as before.
+- **Where the docs are silent:** declare `instance : SpecSilent State Op := ⟨fun s op => ...⟩` to mark the steps whose result in the spec is a guess. A difference at such a step is not a failure: styx counts it, shrinks one trace per class, and lists it. The trace stops at that step, because the two states can differ after it. If the outputs agree at a silent step, the trace goes on, and a later documented difference is a failure. Crashes, sanitizer reports, invariants, and allocation failures still fail. The libFuzzer pass skips such differences without listing them, and `--threads` and `--impl-b` ignore `SpecSilent`.
 - Checked integer ops (`Styx.checkedAdd`/`Sub`/`Mul`) for specs that reject overflow; raw `Int64` wraps.
 
 ## 2. Type & Little-Endian Wire Table
@@ -39,7 +41,7 @@ Imports compiled `.olean` and emits **only** C++23:
 - `<name>_harness.hpp`: self-contained `styx::ByteCursor` (no `FuzzedDataProvider`), `decode_trace`, `execute_trace`, golden wire tests, and AST-driven structural mutation tests.
 - Trace bytes: `Config` then `Op`s to end of input. Transcript: `0x00 Observable (Response Observable)*`, or `0x01 InitErr`; Lean's `StateMachineSpec.transcript` is the reference.
 
-## 4. Transactional 7-Function C ABI (`styx_ffi_bridge.c`)
+## 4. Transactional 8-Function C ABI (`styx_ffi_bridge.c`)
 ```c
 typedef int32_t styx_status;  /* STYX_INIT_REJECTED = 1, STYX_OK = 0, STYX_ERR_HANDLE = -1,
                                  STYX_ERR_DECODE = -2, STYX_ERR_BUF_TOO_SMALL = -3, STYX_ERR_INTERNAL = -4 */
@@ -47,6 +49,7 @@ void    styx_oracle_runtime_init(void);
 styx_status styx_oracle_init(const uint8_t* cfg, size_t len, uint64_t* out_handle);
 styx_status styx_oracle_step(uint64_t h, const uint8_t* op, size_t len, uint8_t* out, size_t* out_len);
 styx_status styx_oracle_observe(uint64_t h, uint8_t* out, size_t* out_len);
+styx_status styx_oracle_silent(uint64_t h, const uint8_t* op, size_t len, int32_t* out);
 styx_status styx_oracle_input(const uint8_t* op, size_t len, uint8_t* out, size_t* out_len);
 styx_status styx_oracle_linearize(const uint8_t* hist, size_t len, uint64_t max_steps, uint8_t* out, size_t* out_len);
 void    styx_oracle_free(uint64_t h);
@@ -54,6 +57,7 @@ void    styx_oracle_free(uint64_t h);
 - Init sequence: `lean_initialize_runtime_module()` → `runtime_initialize_<pkg>_<Entry>(1)` (as of Lean 4.36: no world arg, symbol is package-prefixed; spec modules are Lean `module`s that `meta import` the deriving handler, so the runtime initializer never pulls in the Lean compiler) → `lean_io_mark_end_initialization()`.
 - `init` returns `STYX_INIT_REJECTED` with a live handle when the spec's `init` returns `.error`; `observe` on it yields the encoded `InitErr`, and `step` returns `STYX_ERR_HANDLE`. Handles carry a generation, so stale handles fail with `STYX_ERR_HANDLE`.
 - Transactional `step`: serialize response and verify `encoded.size <= *out_len` **before** mutating the free-list handle table.
+- `silent` writes `1` when `SpecSilent` marks `op` in the current state, else `0`.
 - `input` is stateless. It returns the bytes of `SpecInput.input op`, or `STYX_ERR_DECODE` when the spec has no `SpecInput Op` instance.
 - Single-threaded per process (multi-core via `-jobs=N`), with a mutex at the ABI boundary as defense-in-depth.
 
@@ -62,7 +66,7 @@ void    styx_oracle_free(uint64_t h);
 2. **Contract Compile:** `clang++ -std=c++23 -Wall -Wextra -Werror`.
 3. **Safe-Subset Lint:** `clang-tidy` (no raw owning pointers, C-style casts, narrowing).
 4. **Diff Fuzz + Sanitizers:** Default `hybrid` backend (PRNG `--runs` followed by `libFuzzer` `--fuzz-runs`, falling back to `prng` if no fuzzer runtime exists), with `-fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer`, `UBSAN_OPTIONS=halt_on_error=1:abort_on_error=0:exitcode=78`, `ASAN_OPTIONS=detect_leaks=0:alloc_dealloc_mismatch=0:abort_on_error=0:exitcode=77`. Drivers build with `_LIBCPP_HARDENING_MODE_EXTENSIVE`. Optional white-box `bool check_invariants() const` (exit 4) and `--forbid-allocs` via ASan malloc hooks during `step`/`observe` (exit 5). An uncaught exception, `abort`, or libc++ hardening trap exits 79.
-- **Shrinker (in-process for exits 1/4/5, `--replay-trace` for exits 77/78/79):** (1) truncate at `divergence_step` → (2) binary-search `Config` → (3) `ddmin` over `ops` → (4) shrink `Op` payloads.
+- **Shrinker (in-process for exits 1/4/5, `--replay-trace` for exits 77/78/79):** (1) truncate at `divergence_step` → (2) binary-search `Config` → (3) `ddmin` over `ops` → (4) shrink `Op` payloads. Inside an `Op`, the shrinker also tries each earlier constructor of the same type with the fields that fit, so list the simplest constructor first.
 - The minimal trace is printed op by op, spec vs implementation, by `styx-codegen --explain <spec> <trace> [impl-transcript]` (needs `Repr` on the spec's wire types).
 - **Failure class:** every failure of the check, invariant, or allocation guard has a class: the last action, and each response or `observe` field that differs with the shape of both values (`next: observe.state (spec playing, impl stopped)`). Integers are not part of the class. The shrinker keeps a candidate only if its class is unchanged, so a failure does not shrink into one of another class. Sanitizer reports and crashes have no class: their shrinker compares only the exit code.
 - **Several failures:** `--keep-going N` (PRNG and hybrid backends) runs the whole `--runs` budget in one pass, shrinks every failing trace, and groups the minimal traces by class. It stops early once it has N groups. Each sanitizer report, crash, or oracle error is its own group and starts a new pass with a new seed, up to 4N extra passes. For each group, styx explains the shortest trace and lists the other minimal traces, those with a new set of actions first, because one group can hold two bugs. Two bugs with the same class or exit code can still shrink to the same trace, so rerun after each fix. A class that only a shrink candidate reached is not counted as a group: styx lists it after the summary and keeps its trace, unshrunk, in `<work>/distinct/side-K.trace`. If a shrink candidate crashes, the smallest trace so far is kept beside the crash. The summary says when the search is incomplete. All minimal traces are written to `<work>/distinct/K.trace.min` and listed with hit counts in `<work>/distinct/groups.txt`.

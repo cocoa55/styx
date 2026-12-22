@@ -13,6 +13,8 @@ Lean 4 runs only during builds and tests. Your shipped binary contains no Lean c
 
 You can attach `@[cpp_range(lo, hi)]` from `Styx/Range.lean` to structure fields to bound generated integer values and `List`, `Array`, or `ByteArray` lengths. For a constructor argument, write `cpp_range Op.ctor field (lo, hi)`.
 
+Use `cpp_weight Op.ctor n` to run an action more often, and `cpp_favor Op.ctor field [v, ...]` to try exact values such as a limit and one past it. When the documentation does not say what a step does, mark it with `SpecSilent`, and `styx` lists differences there without failing the check.
+
 ## Starting a new spec
 
 `styx new parser <Name> --dir DIR` and `styx new machine <Name> --dir DIR` write a spec and an adapter that pass `styx check` as written. Replace the placeholder model and adapter body with the real ones.
@@ -33,7 +35,7 @@ Every `styx check` run executes four gates in order and stops at the first failu
 1. **Spec proof and audit.** `lake build` proves your Lean 4 invariants. `Styx.Audit` rejects `sorryAx`, `partial`, `unsafe`, `opaque`, and noncomputable definitions.
 2. **Contract compile.** `clang++ -std=c++23 -Wall -Wextra -Werror` checks your C++23 type against the generated contract header and its `Implementation` concept.
 3. **Safe-subset lint.** `clang-tidy` checks your implementation header against `.clang-tidy` to block raw owning pointers, C-style casts, and unchecked narrowing conversions.
-4. **Hybrid fuzzing, sanitizers, and shrinking.** The default `hybrid` backend runs a seeded PRNG with a per-trace `ValuePool` followed by coverage-guided `libFuzzer` over a transactional 7-function C ABI. It calls optional white-box `bool check_invariants() const` methods, enforces zero hot-path heap allocations under `--forbid-allocs`, links prebuilt third-party libraries via `--link FILE|FLAG`, and shrinks failures with structural shrinking (`Candidates<T>`) before byte-level delta debugging (`ddmin`). Crashes run on a 1 MiB alternate signal stack so implementation segfaults produce shrunk traces and Lean oracle crashes report exit code 80.
+4. **Hybrid fuzzing, sanitizers, and shrinking.** The default `hybrid` backend runs a seeded PRNG with a per-trace `ValuePool` followed by coverage-guided `libFuzzer` over a transactional 8-function C ABI. It calls optional white-box `bool check_invariants() const` methods, enforces zero hot-path heap allocations under `--forbid-allocs`, links prebuilt third-party libraries via `--link FILE|FLAG`, and shrinks failures with structural shrinking (`Candidates<T>`) before byte-level delta debugging (`ddmin`). Crashes run on a 1 MiB alternate signal stack so implementation segfaults produce shrunk traces and Lean oracle crashes report exit code 80.
 
 Add `--keep-going N` to collect up to N groups of failures in one run. A group holds the failures that end in the same action with the same wrong fields. One group can still hide two bugs, so `styx` lists every distinct minimal trace in the group, not only the one it explains. Rerun after each fix, because two such bugs can shrink to the same trace.
 

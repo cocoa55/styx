@@ -96,7 +96,20 @@ def decodeImpl (n : Nat) : List UInt8 → Option (Outcome Response Observable In
     | .error _ => none
   | _ => none
 
-variable [Repr Config] [Repr Op] [Repr Response] [Repr Observable] [Repr InitErr] [SpecInput? Op]
+variable [Repr Config] [Repr Op] [Repr Response] [Repr Observable] [Repr InitErr] [SpecInput? Op] [SpecSilent? State Op]
+
+def silentNote (s : State) (op : Op) : String :=
+  if SpecSilent?.silent? s op then "   (the docs don't say: the spec's answer is a guess)" else ""
+
+def silentNotes (spec : StateMachineSpec Config State Op Response Observable InitErr) (c : Config) (ops : List Op) :
+    List String :=
+  match spec.init c with
+  | .error _ => []
+  | .ok s =>
+    let rec go : State → List Op → List String
+      | _, [] => []
+      | s, op :: rest => silentNote s op :: go (spec.step s op).1 rest
+    go s ops
 
 def inputLine (op : Op) : String :=
   match SpecInput?.input? op with
@@ -131,8 +144,9 @@ def explain (spec : StateMachineSpec Config State Op Response Observable InitErr
     | some (.started _ ss) => ss
     | _ => []
   let mut diverged := actual.isSome && !initSame
+  let notes := silentNotes spec c ops
   for ((op, (r, o)), i) in (ops.zip specSteps).zipIdx do
-    out := out ++ s!"op {i + 1}  {fmt op}\n" ++ inputLine op
+    out := out ++ s!"op {i + 1}  {fmt op}{notes[i]?.getD ""}\n" ++ inputLine op
     out := out ++ s!"      spec  {stepLine r o}\n"
     match implSteps[i]? with
     | some (r', o') =>
@@ -175,7 +189,8 @@ def explainRelational (spec : RelationalSpec Config State Op Response Observable
     let mut cur := s0
     let mut diverged := actual.isSome && !initSame
     for (op, i) in ops.zipIdx do
-      out := out ++ s!"op {i + 1}  {fmt op}\n" ++ inputLine op
+      let note := if diverged then "" else silentNote cur op
+      out := out ++ s!"op {i + 1}  {fmt op}{note}\n" ++ inputLine op
       match implSteps[i]? with
       | some (r', o') =>
         if diverged then

@@ -38,6 +38,16 @@ instance (priority := low) {Op : Type} : SpecInput? Op := ⟨fun _ => none⟩
 
 instance {Op : Type} [SpecInput Op] : SpecInput? Op := ⟨fun o => some (SpecInput.input o)⟩
 
+class SpecSilent (State Op : Type) where
+  silent : State → Op → Bool
+
+class SpecSilent? (State Op : Type) where
+  silent? : State → Op → Bool
+
+instance (priority := low) {State Op : Type} : SpecSilent? State Op := ⟨fun _ _ => false⟩
+
+instance {State Op : Type} [SpecSilent State Op] : SpecSilent? State Op := ⟨SpecSilent.silent⟩
+
 namespace StateMachineSpec
 
 variable {Config State Op Response Observable InitErr : Type}

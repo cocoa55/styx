@@ -33,7 +33,7 @@ def signedNum (neg num : Syntax) : Option Int := do
 private def fieldType (decl : Name) : MetaM Name := do
   let some info := (← getEnv).getProjectionFnInfo? decl
     | throwError "cpp_range: `{decl}` is not a structure field"
-  let ty ← forallTelescopeReducing (← getConstInfo decl).type fun _ r => instantiateMVars r
+  let ty ← forallTelescopeReducing (← getConstInfo decl).type fun _ r => do whnfR (← instantiateMVars r)
   unless info.numParams == 0 do throwError "cpp_range: `{decl}` belongs to a structure with parameters"
   match ty.getAppFn.constName? with
   | some n => if (bounds? n).isSome then return n else throwError "cpp_range: `{decl}` has type `{ty}`, not a fixed-width integer or a List/Array/ByteArray"
@@ -65,5 +65,29 @@ def get? (env : Environment) (field : Name) : Option (Int × Int) :=
   match cppRangeAttr.getParam? env field with
   | some b => some b
   | none => (ctorRangeExt.getState env).find? field
+
+initialize weightExt : SimplePersistentEnvExtension (Name × Nat) (NameMap Nat) ←
+  registerSimplePersistentEnvExtension {
+    addEntryFn := fun m (n, w) => m.insert n w
+    addImportedFn := fun ess => ess.foldl (fun m es => es.foldl (fun m (n, w) => m.insert n w) m) {}
+  }
+
+initialize favorExt : SimplePersistentEnvExtension (Name × List Int) (NameMap (List Int)) ←
+  registerSimplePersistentEnvExtension {
+    addEntryFn := fun m (n, vs) => m.insert n vs
+    addImportedFn := fun ess => ess.foldl (fun m es => es.foldl (fun m (n, vs) => m.insert n vs) m) {}
+  }
+
+def maxWeight : Nat := 1000
+
+syntax (name := cppWeightCmd) "cpp_weight " ident ppSpace num : command
+
+syntax favored := "-"? num
+
+syntax (name := cppFavorCmd) "cpp_favor " ident ppSpace ident " [" favored,+ "]" : command
+
+def weight? (env : Environment) (ctor : Name) : Option Nat := (weightExt.getState env).find? ctor
+
+def favored? (env : Environment) (field : Name) : Option (List Int) := (favorExt.getState env).find? field
 
 end Styx.Range

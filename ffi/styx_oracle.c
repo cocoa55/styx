@@ -16,6 +16,7 @@
 extern lean_object *STYX_LEAN(_init)(lean_object *cfg);
 extern lean_object *STYX_LEAN(_step)(lean_object *state, lean_object *op);
 extern lean_object *STYX_LEAN(_observe)(lean_object *state);
+extern uint8_t STYX_LEAN(_silent)(lean_object *state, lean_object *op);
 extern lean_object *STYX_LEAN(_input)(lean_object *op);
 extern lean_object *STYX_LEAN(_linearize)(lean_object *hist, uint64_t max_steps);
 extern void styx_bridge_require_init(void);
@@ -157,6 +158,21 @@ styx_status styx_oracle_observe(uint64_t handle, uint8_t *out, size_t *out_len) 
   }
   pthread_mutex_unlock(&g_lock);
   return status;
+}
+
+styx_status styx_oracle_silent(uint64_t handle, const uint8_t *op, size_t len, int32_t *out) {
+  styx_bridge_require_init();
+  if (out == NULL || (op == NULL && len != 0U)) return STYX_ERR_INTERNAL;
+  pthread_mutex_lock(&g_lock);
+  slot *s = lookup(handle);
+  if (s == NULL || s->state == NULL) {
+    pthread_mutex_unlock(&g_lock);
+    return STYX_ERR_HANDLE;
+  }
+  lean_inc(s->state);
+  *out = STYX_LEAN(_silent)(s->state, to_byte_array(op, len)) != 0U ? 1 : 0;
+  pthread_mutex_unlock(&g_lock);
+  return STYX_OK;
 }
 
 styx_status styx_oracle_input(const uint8_t *op, size_t len, uint8_t *out, size_t *out_len) {

@@ -309,6 +309,58 @@ add_test(NAME m3_known_keeps_failure_whose_shrink_is_killed COMMAND styx check C
          --known ${CMAKE_BINARY_DIR}/m3/keep_going/distinct --work ${CMAKE_BINARY_DIR}/m3/known_kill)
 set_tests_properties(m3_known_keeps_failure_whose_shrink_is_killed PROPERTIES
   PASS_REGULAR_EXPRESSION "exit 137: stopped while shrinking a known failure\n.*styx: search incomplete" FIXTURES_REQUIRED spec_known)
+add_test(NAME m3_weight_reaches_long_streak COMMAND styx check Rare.spec --spec-root ${PROJECT_SOURCE_DIR}/cpp/testdata/generation --impl ${PROJECT_SOURCE_DIR}/cpp/testdata/generation/rare.hpp --type styx_test::Rare --backend prng --runs 2000 -D RARE_STREAK_MUTANT
+         --work ${CMAKE_BINARY_DIR}/m3/streak)
+set_tests_properties(m3_weight_reaches_long_streak PROPERTIES
+  PASS_REGULAR_EXPRESSION "shrunk to 16 op\\(s\\).*failure class fail: response")
+add_test(NAME m3_favor_reaches_boundary_value COMMAND styx check Rare.spec --spec-root ${PROJECT_SOURCE_DIR}/cpp/testdata/generation --impl ${PROJECT_SOURCE_DIR}/cpp/testdata/generation/rare.hpp --type styx_test::Rare --backend prng --runs 2000 -D RARE_BOUNDARY_MUTANT
+         --work ${CMAKE_BINARY_DIR}/m3/boundary)
+set_tests_properties(m3_favor_reaches_boundary_value PROPERTIES
+  PASS_REGULAR_EXPRESSION "shrunk to 1 op\\(s\\).*Op.tap 3000")
+add_test(NAME m3_favor_outside_range_is_rejected COMMAND styx check Outside.spec --spec-root ${PROJECT_SOURCE_DIR}/cpp/testdata/generation --impl ${PROJECT_SOURCE_DIR}/cpp/testdata/generation/rare.hpp --type T
+         --work ${CMAKE_BINARY_DIR}/m3/outside)
+set_tests_properties(m3_favor_outside_range_is_rejected PROPERTIES
+  PASS_REGULAR_EXPRESSION "cpp_favor value 11 of field `ms` is outside its cpp_range \\(0, 10\\)")
+add_test(NAME m3_shrinker_picks_simpler_constructor COMMAND styx check Query.spec
+         --spec-root ${PROJECT_SOURCE_DIR}/cpp/testdata/generation --impl ${PROJECT_SOURCE_DIR}/cpp/testdata/generation/query.hpp
+         --type styx_test::Query -D QUERY_NOT_NULL_MUTANT --backend prng --runs 2000 --work ${CMAKE_BINARY_DIR}/m3/simpler)
+set_tests_properties(m3_shrinker_picks_simpler_constructor PROPERTIES
+  PASS_REGULAR_EXPRESSION "constructor `new` of `Query.Op` is `OpNew_` in C\\+\\+.*op 1  Op.scan \\(Filter.one \\(Cond.isNull true\\)\\)")
+add_test(NAME m3_favor_reaches_structure_field COMMAND styx check Query.spec
+         --spec-root ${PROJECT_SOURCE_DIR}/cpp/testdata/generation --impl ${PROJECT_SOURCE_DIR}/cpp/testdata/generation/query.hpp
+         --type styx_test::Query -D QUERY_BOUNDS_MUTANT --backend prng --runs 20 --work ${CMAKE_BINARY_DIR}/m3/favor_field)
+set_tests_properties(m3_favor_reaches_structure_field PROPERTIES
+  PASS_REGULAR_EXPRESSION "Op.within { low := 0, high := 77 }")
+add_test(NAME m3_unboxed_state COMMAND styx check Query.spec
+         --spec-root ${PROJECT_SOURCE_DIR}/cpp/testdata/generation --impl ${PROJECT_SOURCE_DIR}/cpp/testdata/generation/query.hpp
+         --type styx_test::Query --backend prng --runs 2000 --work ${CMAKE_BINARY_DIR}/m3/unboxed)
+set_tests_properties(m3_unboxed_state PROPERTIES
+  PASS_REGULAR_EXPRESSION "gate 4/4 differential fuzz: ok")
+add_test(NAME m3_silent_spec_is_not_a_failure COMMAND styx check Gap.spec --spec-root ${PROJECT_SOURCE_DIR}/cpp/testdata/spec_silent --impl ${PROJECT_SOURCE_DIR}/cpp/testdata/spec_silent/gap.hpp --type styx_test::Gap --backend prng --runs 2000
+         --work ${CMAKE_BINARY_DIR}/m3/gap)
+set_tests_properties(m3_silent_spec_is_not_a_failure PROPERTIES
+  PASS_REGULAR_EXPRESSION "1 difference\\(s\\) where the spec says the docs are silent; not failures\n  [1-9][0-9]*x  divide: response\n.*Op.divide 0 0 .*gate 4/4 differential fuzz: ok")
+add_test(NAME m3_silent_relational_spec_is_not_a_failure COMMAND styx check GapRel.spec --spec-root ${PROJECT_SOURCE_DIR}/cpp/testdata/spec_silent --impl ${PROJECT_SOURCE_DIR}/cpp/testdata/spec_silent/gap.hpp --type styx_test::Gap --backend prng --runs 2000 -D GAP_RELATIONAL
+         --work ${CMAKE_BINARY_DIR}/m3/gap_rel)
+set_tests_properties(m3_silent_relational_spec_is_not_a_failure PROPERTIES
+  PASS_REGULAR_EXPRESSION "[1-9][0-9]*x  divide: response rejected.*gate 4/4 differential fuzz: ok")
+add_test(NAME m3_silent_spec_still_catches_documented_bug COMMAND styx check Gap.spec --spec-root ${PROJECT_SOURCE_DIR}/cpp/testdata/spec_silent --impl ${PROJECT_SOURCE_DIR}/cpp/testdata/spec_silent/gap.hpp --type styx_test::Gap --backend prng --runs 2000 -D GAP_DIVIDE_MUTANT --keep-going 5
+         --work ${CMAKE_BINARY_DIR}/m3/gap_bug)
+set_tests_properties(m3_silent_spec_still_catches_documented_bug PROPERTIES
+  PASS_REGULAR_EXPRESSION "1 distinct minimal failure\\(s\\) in 1 group.*docs are silent")
+add_test(NAME m3_silent_depends_on_state COMMAND styx check Gap.spec --spec-root ${PROJECT_SOURCE_DIR}/cpp/testdata/spec_silent --impl ${PROJECT_SOURCE_DIR}/cpp/testdata/spec_silent/gap.hpp --type styx_test::Gap --backend prng --runs 2000 -D GAP_AFTER_RESET_MUTANT
+         --work ${CMAKE_BINARY_DIR}/m3/gap_state)
+set_tests_properties(m3_silent_depends_on_state PROPERTIES
+  PASS_REGULAR_EXPRESSION "shrunk to 2 op\\(s\\).*op 1  Op.reset\n.*op 2  Op.divide 0 0\n")
+add_test(NAME m3_diff_ignores_silent_spec COMMAND styx check Gap.spec
+         --spec-root ${PROJECT_SOURCE_DIR}/cpp/testdata/spec_silent --impl ${PROJECT_SOURCE_DIR}/cpp/testdata/spec_silent/gap.hpp
+         --type styx_test::Gap --impl-b ${PROJECT_SOURCE_DIR}/cpp/testdata/spec_silent/gap_zero.hpp --type-b styx_test::GapZero
+         --runs 200 --work ${CMAKE_BINARY_DIR}/m3/gap_diff)
+set_tests_properties(m3_diff_ignores_silent_spec PROPERTIES PASS_REGULAR_EXPRESSION "A breaks the spec, B matches the spec")
+add_test(NAME m3_silent_spec_still_catches_crash COMMAND styx check Gap.spec --spec-root ${PROJECT_SOURCE_DIR}/cpp/testdata/spec_silent --impl ${PROJECT_SOURCE_DIR}/cpp/testdata/spec_silent/gap.hpp --type styx_test::Gap --backend prng --runs 2000 -D GAP_CRASH_MUTANT
+         --work ${CMAKE_BINARY_DIR}/m3/gap_crash)
+set_tests_properties(m3_silent_spec_still_catches_crash PROPERTIES
+  PASS_REGULAR_EXPRESSION "exit 79.*Op.divide 0 0   \\(the docs don.t say")
 add_test(NAME m3_diff_agreeing_impls COMMAND styx check Csv.spec
          --spec-root ${PROJECT_SOURCE_DIR}/cpp/testdata/spec_input --impl ${PROJECT_SOURCE_DIR}/cpp/testdata/spec_input/csv.hpp
          --type styx_test::Csv --impl-b ${PROJECT_SOURCE_DIR}/cpp/testdata/spec_input/csv.hpp --type-b styx_test::Csv
