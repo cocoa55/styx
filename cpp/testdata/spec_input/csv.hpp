@@ -34,6 +34,10 @@ namespace styx_test {
 #ifdef CSV_KILL_ON_SHRINK_MUTANT
   if (field == 50U) static_cast<void>(std::raise(SIGKILL));
 #endif
+#ifdef CSV_ABORT_ABOVE_200_MUTANT
+  if (field > 200U) std::abort();
+  if (field == 200U) return total;
+#endif
 #ifdef CSV_SEVEN_MUTANT
   if (field == 7U) return total;
 #endif

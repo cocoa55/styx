@@ -782,7 +782,7 @@ class Shrinker {
     return best_;
   }
 
-  [[nodiscard]] const std::map<std::string, Trace<H>>& others() const noexcept { return others_; }
+  void on_other_failure(std::function<void(const Trace<H>&, const std::string&)> report) { other_ = std::move(report); }
 
   void save_progress_to(std::string path) { progress_ = std::move(path); }
 
@@ -795,11 +795,16 @@ class Shrinker {
     if (is_in_process_shrinkable(code_)) {
       const Verdict v = judge<H, Impl>(t);
       if (v.code == code_ && (cls_.empty() || v.cls == cls_)) return true;
-      if (is_in_process_shrinkable(v.code)) others_.try_emplace(v.cls, t);
+      if (other_ && is_in_process_shrinkable(v.code)) other_(t, v.cls);
       return false;
     }
     write_file(scratch_, encode_trace(t));
-    return replay_out_of_process(scratch_) == code_;
+    const int code = replay_out_of_process(scratch_);
+    if (code == code_) return true;
+    if (other_ && code != kPass) {
+      other_(t, is_in_process_shrinkable(code) ? judge<H, Impl>(t).cls : "exit " + std::to_string(code));
+    }
+    return false;
   }
 
   bool accept(const Trace<H>& t) {
@@ -948,44 +953,10 @@ class Shrinker {
   std::string scratch_;
   std::string cls_;
   std::string progress_;
-  std::map<std::string, Trace<H>> others_;
+  std::function<void(const Trace<H>&, const std::string&)> other_;
   std::function<bool(const Trace<H>&)> keeps_;
   std::size_t tried_ = 0;
 };
-
-template <class H, class Impl>
-int shrink_and_report(const Bytes& original, const std::string& out_path) {
-  const auto trace = decode_trace<H>(original);
-  if (!trace) {
-    std::fprintf(stderr, "styx shrink: artifact is not a valid trace\n");
-    return kUsage;
-  }
-  const std::string scratch = out_path + ".candidate";
-  write_file(scratch, original);
-  const int code = replay_out_of_process(scratch);
-  if (code == kPass) {
-    std::fprintf(stderr, "styx shrink: failure did not reproduce out of process\n");
-    std::remove(scratch.c_str());
-    return kMismatch;
-  }
-  std::size_t divergence = trace->ops.size();
-  std::string cls;
-  if (is_in_process_shrinkable(code)) {
-    Verdict v = judge<H, Impl>(*trace);
-    divergence = v.step;
-    cls = std::move(v.cls);
-  }
-  Shrinker<H, Impl> shrinker(*trace, code, scratch, cls);
-  const Trace<H>& best = shrinker.run(divergence);
-  const Bytes shrunk = encode_trace(best);
-  write_file(out_path, shrunk);
-  std::remove(scratch.c_str());
-  std::printf("styx shrink: exit %d, %zu ops -> shrunk to %zu op(s) after %zu candidates\n", code,
-              trace->ops.size(), best.ops.size(), shrinker.candidates());
-  std::printf("styx shrink: minimal trace %s written to %s\n", hex(shrunk).c_str(), out_path.c_str());
-  if (!cls.empty()) std::printf("styx shrink: failure class %s\n", cls.c_str());
-  return code;
-}
 
 class FailureIndex {
  public:
@@ -1016,6 +987,10 @@ class FailureIndex {
     std::ofstream(dir_ / "side.tsv", std::ios::app) << name << '\t' << cls << '\n';
   }
 
+  void record_known(const std::string& cls) {
+    if (known_.insert(cls).second) std::ofstream(dir_ / "known.txt", std::ios::app) << cls << '\n';
+  }
+
   [[nodiscard]] std::string begin(const Bytes& original, const std::string& cls) const {
     std::ofstream(dir_ / "pending.class") << cls << '\n';
     write_file((dir_ / "pending.trace").string(), original);
@@ -1035,7 +1010,47 @@ class FailureIndex {
   std::map<Bytes, std::string> ids_;
   std::set<std::string> classes_;
   std::set<std::string> sides_;
+  std::set<std::string> known_;
 };
+
+template <class H, class Impl>
+int shrink_and_report(const Bytes& original, const std::string& out_path, const std::string& sides = {}) {
+  const auto trace = decode_trace<H>(original);
+  if (!trace) {
+    std::fprintf(stderr, "styx shrink: artifact is not a valid trace\n");
+    return kUsage;
+  }
+  const std::string scratch = out_path + ".candidate";
+  write_file(scratch, original);
+  const int code = replay_out_of_process(scratch);
+  if (code == kPass) {
+    std::fprintf(stderr, "styx shrink: failure did not reproduce out of process\n");
+    std::remove(scratch.c_str());
+    return kMismatch;
+  }
+  std::size_t divergence = trace->ops.size();
+  std::string cls;
+  if (is_in_process_shrinkable(code)) {
+    Verdict v = judge<H, Impl>(*trace);
+    divergence = v.step;
+    cls = std::move(v.cls);
+  }
+  Shrinker<H, Impl> shrinker(*trace, code, scratch, cls);
+  std::optional<FailureIndex> index;
+  if (!sides.empty()) {
+    index.emplace(sides);
+    shrinker.on_other_failure([&](const Trace<H>& t, const std::string& other) { index->record_side(encode_trace(t), other); });
+  }
+  const Trace<H>& best = shrinker.run(divergence);
+  const Bytes shrunk = encode_trace(best);
+  write_file(out_path, shrunk);
+  std::remove(scratch.c_str());
+  std::printf("styx shrink: exit %d, %zu ops -> shrunk to %zu op(s) after %zu candidates\n", code,
+              trace->ops.size(), best.ops.size(), shrinker.candidates());
+  std::printf("styx shrink: minimal trace %s written to %s\n", hex(shrunk).c_str(), out_path.c_str());
+  if (!cls.empty()) std::printf("styx shrink: failure class %s\n", cls.c_str());
+  return code;
+}
 
 template <class H, class Impl>
 int collect(std::uint64_t seed, std::uint64_t runs, std::uint64_t max_ops, const std::string& dir, std::uint64_t limit) {
@@ -1057,11 +1072,12 @@ int collect(std::uint64_t seed, std::uint64_t runs, std::uint64_t max_ops, const
     }
     Shrinker<H, Impl> shrinker(trace, v.code, {}, v.cls);
     shrinker.save_progress_to(index.begin(encode_trace(trace), v.cls));
+    shrinker.on_other_failure([&](const Trace<H>& t, const std::string& cls) { index.record_side(encode_trace(t), cls); });
     const Trace<H>& best = shrinker.run(v.step);
-    for (const auto& [cls, other] : shrinker.others()) index.record_side(encode_trace(other), cls);
     const Bytes minimal = encode_trace(best);
     if (std::find(g_known_ops.begin(), g_known_ops.end(), minimal) != g_known_ops.end()) {
       ++known;
+      index.record_known(v.cls);
       index.end();
       continue;
     }
@@ -1366,6 +1382,7 @@ int main(int argc, char** argv) {
   std::optional<std::string> shrink_workload_path;
   std::string history_out;
   std::string collect_dir;
+  std::string sides_dir;
   std::uint64_t collect_limit = 0;
   int diff_mode = 0;
   std::uint64_t diff_p0 = 0;
@@ -1417,7 +1434,9 @@ int main(int argc, char** argv) {
       i += 3;
       continue;
     }
-    if (a == "--replay-trace" && has_value) {
+    if (a == "--sides" && has_value) {
+      sides_dir = std::string(args[++i]);
+    } else if (a == "--replay-trace" && has_value) {
       replay_path = std::string(args[++i]);
     } else if (a == "--impl-transcript" && has_value) {
       transcript_path = std::string(args[++i]);
@@ -1525,7 +1544,7 @@ int main(int argc, char** argv) {
   if (shrink_path) {
     const auto bytes = read_file(*shrink_path);
     if (!bytes) return kUsage;
-    return shrink_and_report<H, Impl>(*bytes, *shrink_path + ".min");
+    return shrink_and_report<H, Impl>(*bytes, *shrink_path + ".min", sides_dir);
   }
   if (!collect_dir.empty()) return collect<H, Impl>(seed, runs, max_ops, collect_dir, collect_limit);
   install_alloc_hook_once();

@@ -978,12 +978,16 @@ void report_groups(const Options& o, const fs::path& driver, const fs::path& lak
 void report_sides(const fs::path& dir) {
   constexpr std::size_t kListed = 10;
   const auto groups = read_groups(dir);
+  std::vector<std::string> known;
+  std::ifstream triaged(dir / "known.txt");
+  for (std::string line; std::getline(triaged, line);) known.push_back(line);
   std::vector<std::string> sides;
   std::ifstream in(dir / "side.tsv");
   for (std::string line; std::getline(in, line);) {
     const auto tab = line.find('\t');
     if (tab == std::string::npos) continue;
-    if (std::ranges::find(groups, line.substr(tab + 1), &FailureGroup::cls) != groups.end()) continue;
+    const std::string cls = line.substr(tab + 1);
+    if (std::ranges::find(groups, cls, &FailureGroup::cls) != groups.end() || std::ranges::find(known, cls) != known.end()) continue;
     sides.push_back(line.replace(tab, 1, "  "));
   }
   if (sides.empty()) return;
@@ -1051,12 +1055,13 @@ int run_collect(const Options& o, const fs::path& driver, const fs::path& lake_d
       cls.erase(std::min(cls.find('\n'), cls.size()));
       add_minimal(dir, read_text(dir / "pending.trace"), [&](const std::string&) { return cls; });
       fs::remove(dir / "pending.trace", ec);
+      fs::remove(dir / "pending.class", ec);
     }
     if (!fs::exists(art)) {
       finished = rc == 0 || rc == 1 || rc == 4 || rc == 5;
       break;
     }
-    static_cast<void>(run({driver.string(), "--shrink", art.string()}));
+    static_cast<void>(run({driver.string(), "--shrink", art.string(), "--sides", dir.string()}));
     add_minimal(dir, read_text(fs::exists(art_min) ? art_min : art), [&](const std::string& id) {
       return "exit " + std::to_string(rc) + ": " + exit_name(rc) + " (trace " + id + ")";
     });
