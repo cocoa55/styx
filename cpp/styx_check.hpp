@@ -782,6 +782,8 @@ class Shrinker {
     return best_;
   }
 
+  void save_progress_to(std::string path) { progress_ = std::move(path); }
+
   [[nodiscard]] std::size_t candidates() const noexcept { return tried_; }
 
  private:
@@ -799,6 +801,7 @@ class Shrinker {
   bool accept(const Trace<H>& t) {
     if (!fails(t)) return false;
     best_ = t;
+    if (!progress_.empty()) write_file(progress_, encode_trace(best_));
     return true;
   }
 
@@ -940,6 +943,7 @@ class Shrinker {
   int code_;
   std::string scratch_;
   std::string cls_;
+  std::string progress_;
   std::function<bool(const Trace<H>&)> keeps_;
   std::size_t tried_ = 0;
 };
@@ -998,6 +1002,18 @@ class FailureIndex {
     std::ofstream(dir_ / "index.tsv", std::ios::app) << at->second << '\t' << cls << '\t' << join({actions.begin(), actions.end()}) << '\n';
   }
 
+  [[nodiscard]] std::string begin(const Bytes& original, const std::string& cls) const {
+    std::ofstream(dir_ / "pending.class") << cls << '\n';
+    write_file((dir_ / "pending.trace").string(), original);
+    return (dir_ / "pending.trace").string();
+  }
+
+  void end() const {
+    std::error_code ec;
+    std::filesystem::remove(dir_ / "pending.trace", ec);
+    std::filesystem::remove(dir_ / "pending.class", ec);
+  }
+
   [[nodiscard]] std::size_t classes() const noexcept { return classes_.size(); }
 
  private:
@@ -1025,10 +1041,12 @@ int collect(std::uint64_t seed, std::uint64_t runs, std::uint64_t max_ops, const
       return v.code;
     }
     Shrinker<H, Impl> shrinker(trace, v.code, {}, v.cls);
+    shrinker.save_progress_to(index.begin(encode_trace(trace), v.cls));
     const Trace<H>& best = shrinker.run(v.step);
     const Bytes minimal = encode_trace(best);
     if (std::find(g_known_ops.begin(), g_known_ops.end(), minimal) != g_known_ops.end()) {
       ++known;
+      index.end();
       continue;
     }
     ++failing;
@@ -1036,13 +1054,10 @@ int collect(std::uint64_t seed, std::uint64_t runs, std::uint64_t max_ops, const
     std::set<std::string> actions;
     for (const auto& op : best.ops) actions.insert(Label<typename H::Op>::of(op));
     index.record(minimal, v.cls, actions);
+    index.end();
   }
   std::printf("styx check: %llu traces, %llu failed (seed %llu)\n", static_cast<unsigned long long>(run),
               static_cast<unsigned long long>(failing), static_cast<unsigned long long>(seed));
-  if (run < runs) {
-    std::printf("styx check: stopped at %zu failure groups with %llu traces left; raise --keep-going to run them\n",
-                index.classes(), static_cast<unsigned long long>(runs - run));
-  }
   if (known > 0) std::printf("styx check: %llu traces hit known failures\n", static_cast<unsigned long long>(known));
   return first;
 }

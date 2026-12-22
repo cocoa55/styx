@@ -268,6 +268,12 @@ add_test(NAME m3_keep_going_separates_crash_from_mismatch COMMAND styx check Csv
          --work ${CMAKE_BINARY_DIR}/m3/keep_going_crash)
 set_tests_properties(m3_keep_going_separates_crash_from_mismatch PROPERTIES
   PASS_REGULAR_EXPRESSION "most frequent first\n.*Op: response\n.*exit 79: crash or uncaught exception.*2 group\\(s\\)|most frequent first\n.*exit 79: crash or uncaught exception.*Op: response\n.*2 group\\(s\\)")
+add_test(NAME m3_keep_going_keeps_failure_when_shrinking_crashes COMMAND styx check Csv.spec
+         --spec-root ${PROJECT_SOURCE_DIR}/cpp/testdata/spec_input --impl ${PROJECT_SOURCE_DIR}/cpp/testdata/spec_input/csv.hpp
+         --type styx_test::Csv -D CSV_DROP_LAST_MUTANT -D CSV_CRASH_ON_SHRINK_MUTANT --backend prng --runs 2000 --keep-going 3
+         --work ${CMAKE_BINARY_DIR}/m3/keep_going_shrink_crash)
+set_tests_properties(m3_keep_going_keeps_failure_when_shrinking_crashes PROPERTIES
+  PASS_REGULAR_EXPRESSION "most frequent first\n.*Op: response\n.*styx: search incomplete")
 add_test(NAME m3_keep_going_groups_by_field_and_action COMMAND styx check Styx.OrderBook.spec --impl ${PROJECT_SOURCE_DIR}/cpp/order_book.hpp
          --type styx::order_book::OrderBook -D STYX_M4_MUTANT --backend prng --runs 2000 --keep-going 50
          --work ${CMAKE_BINARY_DIR}/m3/keep_going_fields)

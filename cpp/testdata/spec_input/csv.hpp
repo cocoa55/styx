@@ -27,6 +27,9 @@ namespace styx_test {
 #ifdef CSV_CRASH_MUTANT
   if (field == 13U) std::abort();
 #endif
+#ifdef CSV_CRASH_ON_SHRINK_MUTANT
+  if (field == 50U) std::abort();
+#endif
 #ifdef CSV_SEVEN_MUTANT
   if (field == 7U) return total;
 #endif

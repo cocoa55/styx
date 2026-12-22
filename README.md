@@ -35,7 +35,7 @@ Every `styx check` run executes four gates in order and stops at the first failu
 3. **Safe-subset lint.** `clang-tidy` checks your implementation header against `.clang-tidy` to block raw owning pointers, C-style casts, and unchecked narrowing conversions.
 4. **Hybrid fuzzing, sanitizers, and shrinking.** The default `hybrid` backend runs a seeded PRNG with a per-trace `ValuePool` followed by coverage-guided `libFuzzer` over a transactional 7-function C ABI. It calls optional white-box `bool check_invariants() const` methods, enforces zero hot-path heap allocations under `--forbid-allocs`, links prebuilt third-party libraries via `--link FILE|FLAG`, and shrinks failures with structural shrinking (`Candidates<T>`) before byte-level delta debugging (`ddmin`). Crashes run on a 1 MiB alternate signal stack so implementation segfaults produce shrunk traces and Lean oracle crashes report exit code 80.
 
-Add `--keep-going N` to collect up to N groups of failures in one run. A group holds the failures that end in the same action with the same wrong fields. One group can still hide two bugs, so `styx` lists every distinct minimal trace in the group, not only the one it explains.
+Add `--keep-going N` to collect up to N groups of failures in one run. A group holds the failures that end in the same action with the same wrong fields. One group can still hide two bugs, so `styx` lists every distinct minimal trace in the group, not only the one it explains. Rerun after each fix, because two such bugs can shrink to the same trace.
 
 ## Concurrent checking
 

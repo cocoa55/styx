@@ -926,8 +926,9 @@ void report_groups(const Options& o, const fs::path& driver, const fs::path& lak
       for (const auto& m : group.members) out << (dir / (m.id + ".trace.min")).string() << '\n';
     }
   }
-  static_cast<void>(
-      run({STYX_LAKE, "exe", "styx-codegen", "--summarize", o.spec, list.string(), lines.string()}, lake_dir.string()));
+  if (run({STYX_LAKE, "exe", "styx-codegen", "--summarize", o.spec, list.string(), lines.string()}, lake_dir.string()) != 0) {
+    std::printf("styx: could not print the actions of each trace; replay the trace files instead\n");
+  }
   std::ifstream in(lines);
   std::ofstream all(dir / "groups.txt");
   std::size_t distinct = 0;
@@ -943,7 +944,12 @@ void report_groups(const Options& o, const fs::path& driver, const fs::path& lak
     const auto& group = groups[g];
     std::printf("styx: failure group %zu: %s (%zu failing traces, %zu distinct minimal)\n", g + 1, group.cls.c_str(),
                 group.hits, group.members.size());
-    explain_trace(o, driver, lake_dir, dir / (group.members.front().id + ".trace.min"));
+    const fs::path lead = dir / (group.members.front().id + ".trace.min");
+    if (group.cls.starts_with("exit 80:")) {
+      std::printf("styx: replay with %s --replay-trace %s\n", driver.c_str(), lead.c_str());
+    } else {
+      explain_trace(o, driver, lake_dir, lead);
+    }
     if (group.members.size() == 1) continue;
     std::printf("styx: also in group %zu, possibly from another cause\n", g + 1);
     const std::size_t shown = std::min(group.members.size(), kListed + 1);
@@ -980,6 +986,23 @@ std::string exit_name(int rc) {
   }
 }
 
+template <class F>
+void add_minimal(const fs::path& dir, const std::string& minimal, F class_of) {
+  std::string id;
+  std::size_t count = 0;
+  for (const auto& entry : fs::directory_iterator(dir)) {
+    const std::string name = entry.path().filename().string();
+    if (!name.ends_with(".trace.min") || name.starts_with("attempt")) continue;
+    ++count;
+    if (read_text(entry.path()) == minimal) id = name.substr(0, name.find('.'));
+  }
+  if (id.empty()) {
+    id = std::to_string(count + 1);
+    std::ofstream(dir / (id + ".trace.min"), std::ios::binary) << minimal;
+  }
+  std::ofstream(dir / "index.tsv", std::ios::app) << id << '\t' << class_of(id) << "\t\n";
+}
+
 int run_collect(const Options& o, const fs::path& driver, const fs::path& lake_dir, const fs::path& work) {
   const fs::path dir = work / "distinct";
   std::error_code ec;
@@ -987,6 +1010,7 @@ int run_collect(const Options& o, const fs::path& driver, const fs::path& lake_d
   fs::create_directories(dir);
   const std::uint64_t base = std::stoull(o.seed);
   int first = 0;
+  bool finished = false;
   for (std::size_t attempt = 0; attempt <= o.keep_going * 4; ++attempt) {
     const fs::path art = dir / "attempt.trace";
     const fs::path art_min = art.string() + ".min";
@@ -996,22 +1020,20 @@ int run_collect(const Options& o, const fs::path& driver, const fs::path& lake_d
                         o.max_ops, "--artifact", art.string(), "--collect", dir.string(), std::to_string(o.keep_going)},
                        std::nullopt, known_env(o.known, {}));
     if (first == 0) first = rc;
-    if (!fs::exists(art)) break;
+    if (!fs::exists(art)) {
+      finished = rc == 0 || rc == 1 || rc == 4 || rc == 5;
+      break;
+    }
+    if (fs::exists(dir / "pending.trace")) {
+      std::string cls = read_text(dir / "pending.class");
+      cls.erase(std::min(cls.find('\n'), cls.size()));
+      add_minimal(dir, read_text(dir / "pending.trace"), [&](const std::string&) { return cls; });
+      fs::remove(dir / "pending.trace", ec);
+    }
     static_cast<void>(run({driver.string(), "--shrink", art.string()}));
-    const std::string minimal = read_text(fs::exists(art_min) ? art_min : art);
-    std::string id;
-    std::size_t count = 0;
-    for (const auto& entry : fs::directory_iterator(dir)) {
-      const std::string name = entry.path().filename().string();
-      if (!name.ends_with(".trace.min") || name.starts_with("attempt")) continue;
-      ++count;
-      if (read_text(entry.path()) == minimal) id = name.substr(0, name.find('.'));
-    }
-    if (id.empty()) {
-      id = std::to_string(count + 1);
-      std::ofstream(dir / (id + ".trace.min"), std::ios::binary) << minimal;
-    }
-    std::ofstream(dir / "index.tsv", std::ios::app) << id << "\texit " << rc << ": " << exit_name(rc) << " (trace " << id << ")\n";
+    add_minimal(dir, read_text(fs::exists(art_min) ? art_min : art), [&](const std::string& id) {
+      return "exit " + std::to_string(rc) + ": " + exit_name(rc) + " (trace " + id + ")";
+    });
     if (read_groups(dir).size() >= o.keep_going) break;
   }
   fs::remove(dir / "attempt.trace", ec);
@@ -1019,6 +1041,13 @@ int run_collect(const Options& o, const fs::path& driver, const fs::path& lake_d
   if (first == 0) return 0;
   gate(4, "differential fuzz", first);
   report_groups(o, driver, lake_dir, dir);
+  if (read_groups(dir).size() >= o.keep_going) {
+    std::printf("styx: search incomplete: it stopped at the --keep-going limit of %zu groups; other failures may remain\n",
+                o.keep_going);
+  } else if (!finished) {
+    std::printf("styx: search incomplete: no pass ran all %s traces, because each one crashed first; other failures may remain\n",
+                o.runs.c_str());
+  }
   return first;
 }
 
@@ -1189,6 +1218,7 @@ int check(const Options& o) {
   }
   static_cast<void>(fuzzer_build.wait());
   gate(4, "differential fuzz", rc);
+  if (rc != 0 && o.keep_going > 1) std::printf("styx: --keep-going applies to the PRNG pass; libFuzzer stops at its first failure\n");
   const fs::path minimal = artifact.string() + ".min";
   if (rc == 80 && fs::exists(minimal)) {
     std::printf("styx: the Lean oracle crashed on this trace, so the spec needs fixing (for example, recursion too deep "
