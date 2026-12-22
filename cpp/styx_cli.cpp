@@ -975,6 +975,17 @@ void report_groups(const Options& o, const fs::path& driver, const fs::path& lak
               (dir / "groups.txt").c_str());
 }
 
+std::string exit_name(int rc) {
+  switch (rc) {
+    case 2: return "oracle error";
+    case 77:
+    case 78: return "AddressSanitizer or UndefinedBehaviorSanitizer report";
+    case 79: return "crash or uncaught exception";
+    case 80: return "Lean oracle crash, so fix the spec first";
+    default: return "failure";
+  }
+}
+
 void report_sides(const fs::path& dir) {
   constexpr std::size_t kListed = 10;
   const auto groups = read_groups(dir);
@@ -988,7 +999,13 @@ void report_sides(const fs::path& dir) {
     if (tab == std::string::npos) continue;
     const std::string cls = line.substr(tab + 1);
     if (std::ranges::find(groups, cls, &FailureGroup::cls) != groups.end() || std::ranges::find(known, cls) != known.end()) continue;
-    sides.push_back(line.replace(tab, 1, "  "));
+    std::string text = line.substr(0, tab) + "  " + cls;
+    if (cls.starts_with("exit ")) {
+      text += ": " + exit_name(std::stoi(cls.substr(5)));
+      const auto same = std::ranges::find_if(groups, [&](const FailureGroup& g) { return g.cls.starts_with(cls + ":"); });
+      if (same != groups.end()) text += " (same exit code as group " + std::to_string(same - groups.begin() + 1) + ")";
+    }
+    sides.push_back(text);
   }
   if (sides.empty()) return;
   std::ofstream all(dir / "groups.txt", std::ios::app);
@@ -998,17 +1015,6 @@ void report_sides(const fs::path& dir) {
               sides.size());
   for (std::size_t i = 0; i < std::min(sides.size(), kListed); ++i) std::printf("  %s\n", sides[i].c_str());
   if (sides.size() > kListed) std::printf("  %zu more in %s\n", sides.size() - kListed, (dir / "groups.txt").c_str());
-}
-
-std::string exit_name(int rc) {
-  switch (rc) {
-    case 2: return "oracle error";
-    case 77: return "AddressSanitizer report";
-    case 78: return "UndefinedBehaviorSanitizer report";
-    case 79: return "crash or uncaught exception";
-    case 80: return "Lean oracle crash, so fix the spec first";
-    default: return "failure";
-  }
 }
 
 template <class F>
@@ -1026,6 +1032,15 @@ void add_minimal(const fs::path& dir, const std::string& minimal, F class_of) {
     std::ofstream(dir / (id + ".trace.min"), std::ios::binary) << minimal;
   }
   std::ofstream(dir / "index.tsv", std::ios::app) << id << '\t' << class_of(id) << "\t\n";
+}
+
+bool is_known(const std::vector<std::string>& dirs, const std::string& minimal) {
+  for (const auto& known : dirs) {
+    for (const auto& entry : fs::directory_iterator(known)) {
+      if (entry.path().string().ends_with(".trace.min") && read_text(entry.path()) == minimal) return true;
+    }
+  }
+  return false;
 }
 
 int run_collect(const Options& o, const fs::path& driver, const fs::path& lake_dir, const fs::path& work) {
@@ -1053,7 +1068,12 @@ int run_collect(const Options& o, const fs::path& driver, const fs::path& lake_d
     if (fs::exists(dir / "pending.trace")) {
       std::string cls = read_text(dir / "pending.class");
       cls.erase(std::min(cls.find('\n'), cls.size()));
-      add_minimal(dir, read_text(dir / "pending.trace"), [&](const std::string&) { return cls; });
+      const std::string pending = read_text(dir / "pending.trace");
+      if (is_known(o.known, pending)) {
+        std::ofstream(dir / "known.txt", std::ios::app) << cls << '\n';
+      } else {
+        add_minimal(dir, pending, [&](const std::string&) { return cls; });
+      }
       fs::remove(dir / "pending.trace", ec);
       fs::remove(dir / "pending.class", ec);
     }
